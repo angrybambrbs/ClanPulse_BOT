@@ -195,6 +195,11 @@ async function fetchClanByPlayer(nick) {
   const c = await sbService('clans?select=id,name&id=eq.' + p.clan_id);
   return c && c[0] ? c[0] : null;
 }
+async function fetchClanIdForDiscordUser(discordId) {
+  if (!discordId) return null;
+  const r = await sbService(`players?select=clan_id&discord_id=eq.${discordId}&limit=1`);
+  return r && r[0] ? r[0].clan_id : null;
+}
 async function fetchEvents() {
   const r = await sbService('clan_events?select=id,clan_id,title,starts_at,kind,location&order=starts_at.asc&limit=20');
   return r || [];
@@ -491,10 +496,10 @@ async function handleCommand(cmd, message, args = []) {
     return channel.send({ embeds: [e] });
   }
   if (cmd === 'рейтинг' || cmd === 'rating') {
-    const d = await sbService('clans?select=id,name&limit=5');
-    const clanId = d && d[0] ? d[0].id : null;
+    const clanId = await fetchClanIdForDiscordUser(message.author.id);
     const stats = await fetchLeaderboardForClan(clanId);
-    const e = embed({ title: `🏆 Лидеры рейтинга (первый активный клан)`, description: stats.slice(0, 15).map((s, i) => `${i + 1}. **#${s.player_id}** — ${s.kills}K / ${s.deaths}D / ${s.assists}P`).join('\n') || 'Нет данных.' });
+    const scope = clanId ? 'рейтинг вашего клана' : 'общий рейтинг';
+    const e = embed({ title: `🏆 ${scope}`, description: stats.slice(0, 15).map((s, i) => `${i + 1}. **#${s.player_id}** — ${s.kills}K / ${s.deaths}D / ${s.assists}P`).join('\n') || 'Нет данных.' });
     return channel.send({ embeds: [e] });
   }
 
@@ -527,7 +532,7 @@ async function handleCommand(cmd, message, args = []) {
     }
     const r = await sbService(`matches?select=id&id=eq.${id}`);
     if (!r || !r.length) return channel.send('Матч не найден.');
-    await sbService('matches', 'PATCH', { id, result, team_score: 0 });
+    await sbService('matches', 'PATCH', { id, result });
     await sbService(`match_stats?match_id=eq.${id}`, 'PATCH', { confirmed: true });
     return channel.send(`✅ Матч \`${id}\` исправлен: ${result}, подтверждено.`);
   }
@@ -971,10 +976,10 @@ async function finishMatchCollect(message) {
   const st = matchCollect.get(message.author.id) || {};
   matchCollect.delete(message.author.id);
   if (!st.stage && st.result) return message.reply('Нужна хотя бы стадия (1/2/3).');
-  const members = await sbService('clan_members?select=clan_id&limit=1');
-  const fallback = await sbService('clans?select=id&limit=1');
-  const clanId = (members && members[0] && members[0].clan_id) || (fallback && fallback[0] && fallback[0].id);
-  if (!clanId) return message.reply('Клан не найден — создайте клан на сайте.');
+  const links = await fetchChannelLinks();
+  const link = links.find(l => String(l.channel_id) === String(message.channel.id) && l.kind === 'chat');
+  const clanId = await fetchClanIdForDiscordUser(message.author.id) || (link && link.clan_id) || null;
+  if (!clanId) return message.reply('Клан не найден — привяжи Discord-аккаунт на сайте или используй канал, привязанный к клану (/link).');
   const clan = { id: clanId };
   let parsed = null;
   const row = {

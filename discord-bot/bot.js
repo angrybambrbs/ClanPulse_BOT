@@ -200,6 +200,24 @@ async function fetchClanIdForDiscordUser(discordId) {
   const r = await sbService(`players?select=clan_id&discord_id=eq.${discordId}&limit=1`);
   return r && r[0] ? r[0].clan_id : null;
 }
+async function userIdByDiscord(discordId) {
+  if (!discordId) return null;
+  const r = await sbService(`players?select=user_id&discord_id=eq.${discordId}&limit=1`);
+  return r && r[0] ? r[0].user_id : null;
+}
+async function isPlatformAdminByDiscord(discordId) {
+  const uid = await userIdByDiscord(discordId);
+  if (!uid) return false;
+  const r = await sbService(`platform_admins?select=user_id&user_id=eq.${uid}&limit=1`);
+  return !!(r && r.length);
+}
+async function canManageClanByDiscord(discordId, clanId) {
+  if (!clanId) return false;
+  const uid = await userIdByDiscord(discordId);
+  if (!uid) return false;
+  const r = await sbService(`clan_members?select=role&clan_id=eq.${clanId}&user_id=eq.${uid}&limit=1`);
+  return !!(r && r.length && ['owner', 'officer'].includes(r[0].role));
+}
 async function fetchEvents() {
   const r = await sbService('clan_events?select=id,clan_id,title,starts_at,kind,location&order=starts_at.asc&limit=20');
   return r || [];
@@ -376,6 +394,29 @@ const embed = (e) => new EmbedBuilder(e).setColor('#5865f2').setTimestamp();
 
 async function handleCommand(cmd, message, args = []) {
   const channel = message.channel;
+  const did = message && message.author && message.author.id;
+  const deny = () => channel.send('⛔ Недостаточно прав. Команда доступна администраторам платформы или лидеру/офицеру соответствующего клана с привязанным Discord-аккаунтом.');
+
+  // Административные команды — только для платформа-админов.
+  if (['debug', 'decide'].includes(cmd) && !(await isPlatformAdminByDiscord(did))) return deny();
+
+  // Правка матча — админ или лидер/офицер клана, к которому относится матч.
+  if (cmd === 'fix' && !(await isPlatformAdminByDiscord(did))) {
+    const mr = await sbService(`matches?select=clan_id&id=eq.${encodeURIComponent(String(args[0] || ''))}&limit=1`);
+    if (!(await canManageClanByDiscord(did, mr && mr[0] && mr[0].clan_id))) return deny();
+  }
+
+  // Привязка/отвязка каналов — только ответственные за клан.
+  if ((cmd === 'link' || cmd === 'чат') && !(await isPlatformAdminByDiscord(did))) {
+    const found = await fetchClansByName(String(args[0] || '').trim());
+    if (!(await canManageClanByDiscord(did, found[0] && found[0].id))) return deny();
+  }
+  if (cmd === 'unlink' && !(await isPlatformAdminByDiscord(did))) {
+    const chId = String(args[1] || message.channelId || '');
+    const links = await fetchChannelLinks();
+    const target = links.find(l => l.channel_id === chId);
+    if (!(await canManageClanByDiscord(did, target && target.clan_id))) return deny();
+  }
 
   if (cmd === 'debug') {
     const key = describeKey(serviceKey());
@@ -505,20 +546,8 @@ async function handleCommand(cmd, message, args = []) {
   }
 
   if (cmd === 'help' || cmd === 'помощь') {
-    return channel.send(
-      '🌏 **ClanPulse Бот** в Discord (slash-команды)\n' +
-      '- 🔍 **/clans** — список кланов\n' +
-      '- 📋 **/zone** — активные задания\n' +
-      '- 📈 **/stats** — общая статистика\n' +
-      '- 🗺 **/tactics** — галерея планов\n' +
-      '- 🗳 **/polls** — открытые опросы\n' +
-      '- 🗺 **/maps** — статистика по картам\n' +
-      '- 📐 **/plan <карта>** — тактики под карту\n' +
-      '- 📅 **/next** — ближайшие события\n' +
-      '- 🔗 **/link clan:<название> type:<Чат|События>** — привязать канал\n' +
-      '- ✂️ **/unlink type:<Чат|События>** — отвязать канал\n' +
-      '- ℹ️ **/help** — справка'
-    );
+    const lines = SLASH_COMMANDS.map(c => `• **/${c.name}** — ${CMD_HELP[c.name] || c.description}`).join('\n');
+    return channel.send('🌏 **ClanPulse Бот** — все slash-команды:\n' + lines + '\n\n⛔ Админские команды доступны только администраторам платформы.');
   }
 
   if (cmd === 'чат' || cmd === 'link') {
@@ -723,6 +752,17 @@ const SLASH_COMMANDS = [
     { name: 'accept', description: 'true = принять, false = отклонить', type: 5, required: true },
   ] },
 ];
+const CMD_HELP = {
+  help: 'справка по всем командам', debug: 'диагностика доступа (только админ)', clans: 'список кланов',
+  zone: 'активные задания и зона', stats: 'общая статистика площадки', tactics: 'галерея тактик',
+  link: 'привязать канал к клану (лидер/офицер)', unlink: 'отвязать канал (лидер/офицер)',
+  match: 'сбор матча по скриншоту', apps: 'заявки в кланы', rating: 'топ игроков клана',
+  search: 'поиск клана', contact: 'клан по нику игрока', unconfirmed: 'матчи без подтверждённой статистики',
+  fix: 'исправить результат матча (лидер/офицер)', week: 'статистика недели', events: 'события кланов',
+  polls: 'открытые опросы клана', maps: 'статистика по картам', plan: 'тактики под карту',
+  next: 'ближайшие события', matches: 'таблица матчей', profile: 'профиль клана',
+  decide: 'принять/отклонить заявку (только админ)',
+};
 const SLASH_MAP = {
   help: 'help', debug: 'debug', clans: 'кланы', zone: 'зона', stats: 'стат', tactics: 'тактики',
   link: 'чат', unlink: 'отвязать', match: 'матч', apps: 'заявки', rating: 'рейтинг', search: 'поиск',
@@ -738,9 +778,11 @@ async function registerSlashCommands() {
   if (!client.application) return;
   const result = { at: new Date().toISOString(), global: null, guilds: {}, error: null, names: SLASH_COMMANDS.map(c => c.name) };
   try {
-    const globalCmds = await client.application.commands.set(SLASH_COMMANDS);
-    result.global = globalCmds.size;
-    console.log('Slash-команды зарегистрированы глобально:', globalCmds.size);
+    // Глобальные и guild-команды с одинаковыми именами показываются в Discord дублями.
+    // Оставляем только guild-команды — они появляются сразу и не дублируются.
+    const cleared = await client.application.commands.set([]);
+    result.global = 0;
+    console.log('Глобальные slash-команды очищены, используются guild-команды:', cleared.size);
   } catch (e) {
     result.error = 'global: ' + e.message;
     console.error('Глобальная регистрация slash-команд не удалась:', e.message);

@@ -700,6 +700,10 @@ function escArg(s) {
 return channel.send(`Неизвестная команда: \`${cmd}\`. Напишите \`/help\`.`);
 }
 
+// ── Защита от падения процесса: любые необработанные ошибки логируем, а не убиваем бота ──
+process.on('unhandledRejection', (reason) => { console.error('[ClanPulse][unhandledRejection]', reason); });
+process.on('uncaughtException', (err) => { console.error('[ClanPulse][uncaughtException]', err); });
+
 const client = new Client({ intents: [
   GatewayIntentBits.Guilds,
   GatewayIntentBits.GuildMessages,

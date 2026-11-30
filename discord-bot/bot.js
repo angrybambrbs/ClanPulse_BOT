@@ -286,6 +286,24 @@ async function postEventsDigest() {
   }
 }
 
+async function postDailyDigest() {
+  const links = (await fetchChannelLinks()).filter(l => l.kind === 'events');
+  if (!links.length) return;
+  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  for (const link of links) {
+    const ms = await sbService(`matches?select=id,result,place,extra&clan_id=eq.${link.clan_id}&played_at=gte.${since}&limit=100`);
+    const rows = Array.isArray(ms) ? ms : [];
+    if (!rows.length) continue;
+    const wins = rows.filter(m => String(m.result || '').toLowerCase().includes('побед') || m.place === 1).length;
+    const title = '📊 ClanPulse — сводка дня' + (link.clanName ? ` · ${link.clanName}` : '');
+    const e = embed({
+      title,
+      description: `Боёв за сутки: **${rows.length}**\nПобед: **${wins}**\nВинрейт: **${Math.round(wins / rows.length * 100)}%**`,
+    });
+    await postToDiscord(link.channel_id, { embeds: [e.toJSON()] }).catch(() => null);
+  }
+}
+
 async function fetchStats() {
   const r = await sbGet('rpc/site_stats');
   return r && typeof r === 'object' ? r : null;
@@ -326,6 +344,32 @@ async function postToDiscord(channelId, body, mentions) {
 async function fetchGallery() {
   const r = await sbGet('tactics_gallery?select=title,map_key,author_id,created_at&order=created_at.desc&limit=15');
   return r && Array.isArray(r) ? r : [];
+}
+
+const MAP_NAMES = { berdovka: 'Малая Бердовка', hvoiny: 'Хвойный', nizina: 'Низина' };
+async function fetchOpenPolls(clanId) {
+  const filter = clanId ? `&clan_id=eq.${clanId}` : '';
+  const r = await sbService(`clan_polls?select=id,clan_id,question,options,status,closes_at&status=eq.open${filter}&order=created_at.desc&limit=10`);
+  return Array.isArray(r) ? r : [];
+}
+async function fetchMapStats() {
+  const r = await sbService('matches?select=id,result,place,extra&order=played_at.desc&limit=300');
+  const rows = Array.isArray(r) ? r : [];
+  const out = new Map();
+  for (const m of rows) {
+    const map = m.extra && m.extra.map;
+    if (!map) continue;
+    const o = out.get(map) || { map, n: 0, w: 0 };
+    o.n++;
+    if (String(m.result || '').toLowerCase().includes('побед') || m.place === 1) o.w++;
+    out.set(map, o);
+  }
+  return [...out.values()].sort((a, b) => b.n - a.n);
+}
+async function fetchGalleryForMap(map) {
+  const key = Object.keys(MAP_NAMES).find(k => k === map || MAP_NAMES[k].toLowerCase() === String(map).toLowerCase()) || map;
+  const r = await sbGet(`tactics_gallery?select=title,map_key,author_id&map_key=eq.${encodeURIComponent(key)}&order=created_at.desc&limit=10`);
+  return Array.isArray(r) ? r : [];
 }
 
 const embed = (e) => new EmbedBuilder(e).setColor('#5865f2').setTimestamp();
@@ -419,6 +463,47 @@ async function handleCommand(cmd, message, args = []) {
     return channel.send({ embeds: [e] });
   }
 
+  if (cmd === 'опросы' || cmd === 'polls') {
+    const clanId = await fetchClanIdForDiscordUser(message.author.id);
+    const polls = await fetchOpenPolls(clanId);
+    const e = embed({
+      title: '🗳 Открытые опросы' + (clanId ? ' вашего клана' : ' кланов'),
+      description: polls.length ? polls.slice(0, 10).map(p => `**${p.question}**\n${(Array.isArray(p.options) ? p.options : []).map((o, i) => `${i + 1}. ${o}`).join('\n')}`).join('\n\n') : 'Открытых опросов нет.',
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'карты' || cmd === 'maps') {
+    const rows = await fetchMapStats();
+    const e = embed({
+      title: '🗺 Статистика по картам',
+      description: rows.length ? rows.slice(0, 12).map(r => `**${MAP_NAMES[r.map] || r.map}** — ${r.n} боёв, побед ${r.w} (${Math.round(r.w / r.n * 100)}%)`).join('\n') : 'Карты в боях ещё не указаны.',
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'план' || cmd === 'plan') {
+    const map = String(args[0] || '').trim();
+    if (!map) return channel.send('Укажи карту: **/plan Хвойный**');
+    const plans = await fetchGalleryForMap(map);
+    const e = embed({
+      title: `📐 Тактики: ${MAP_NAMES[map] || map}`,
+      description: plans.length ? plans.map(g => `- **${g.title || 'Без названия'}**${g.author_id ? ` <@${g.author_id}>` : ''}`).join('\n') : 'Для этой карты планов пока нет.',
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'ближайшие' || cmd === 'next') {
+    const events = await fetchEvents();
+    const now = Date.now();
+    const upcoming = events.filter(x => new Date(x.starts_at).getTime() > now).sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at)).slice(0, 5);
+    const e = embed({
+      title: '📅 Ближайшие события',
+      description: upcoming.length ? upcoming.map(x => `- **${x.title || 'Событие'}** — ${new Date(x.starts_at).toLocaleString('ru')}${x.kind ? ` (${x.kind})` : ''}`).join('\n') : 'Ближайших событий нет.',
+    });
+    return channel.send({ embeds: [e] });
+  }
+
   if (cmd === 'help' || cmd === 'помощь') {
     return channel.send(
       '🌏 **ClanPulse Бот** в Discord (slash-команды)\n' +
@@ -426,6 +511,10 @@ async function handleCommand(cmd, message, args = []) {
       '- 📋 **/zone** — активные задания\n' +
       '- 📈 **/stats** — общая статистика\n' +
       '- 🗺 **/tactics** — галерея планов\n' +
+      '- 🗳 **/polls** — открытые опросы\n' +
+      '- 🗺 **/maps** — статистика по картам\n' +
+      '- 📐 **/plan <карта>** — тактики под карту\n' +
+      '- 📅 **/next** — ближайшие события\n' +
       '- 🔗 **/link clan:<название> type:<Чат|События>** — привязать канал\n' +
       '- ✂️ **/unlink type:<Чат|События>** — отвязать канал\n' +
       '- ℹ️ **/help** — справка'
@@ -623,6 +712,10 @@ const SLASH_COMMANDS = [
   ] },
   { name: 'week', description: 'Статистика недели' },
   { name: 'events', description: 'События кланов' },
+  { name: 'polls', description: 'Открытые опросы клана' },
+  { name: 'maps', description: 'Статистика по картам' },
+  { name: 'plan', description: 'Тактики под карту', options: [{ name: 'map', description: 'Название карты', type: 3, required: true }] },
+  { name: 'next', description: 'Ближайшие события' },
   { name: 'matches', description: 'Таблица матчей' },
   { name: 'profile', description: 'Профиль клана', options: [{ name: 'clan', description: 'Название клана', type: 3, required: true }] },
   { name: 'decide', description: 'Принять или отклонить заявку', options: [
@@ -635,6 +728,7 @@ const SLASH_MAP = {
   link: 'чат', unlink: 'отвязать', match: 'матч', apps: 'заявки', rating: 'рейтинг', search: 'поиск',
   contact: 'контакт', unconfirmed: 'неподтверждено', fix: 'править', week: 'статистика',
   events: 'события', matches: 'таблицы', profile: 'профиль',
+  polls: 'опросы', maps: 'карты', plan: 'план', next: 'ближайшие',
 };
 
 // Глобальные команды Discord может кэшировать до часа. Дополнительно регистрируем
@@ -739,6 +833,9 @@ client.on('clientReady', async () => {
   // Посты событий/турниров в привязанные каналы раз в 6 часов
   setInterval(postEventsDigest, 6 * 3600 * 1000);
   postEventsDigest();
+  // Ежедневная сводка боёв в привязанные каналы событий.
+  setInterval(postDailyDigest, 24 * 3600 * 1000);
+  setTimeout(postDailyDigest, 60 * 1000);
   // Оптимистичная статистика + разбор нераспознанных раз в 7 дней
   setInterval(async () => { await gatherStats(); await statDigest(); await repostUnrecognizedDigest(); }, 7 * 24 * 3600 * 1000);
   setTimeout(async () => { await gatherStats(); await statDigest(); await repostUnrecognizedDigest(); }, 7 * 24 * 3600 * 1000);

@@ -780,7 +780,7 @@ async function handleCommand(cmd, message, args = []) {
       chId = String(args[0] || message.channelId || '');
     }
     const links = await fetchChannelLinks();
-    const target = links.find(l => l.channel_id === chId && l.kind === kind);
+    const target = links.find(l => String(l.channel_id) === String(chId) && l.kind === kind);
     if (!(await canManageClanByDiscord(did, target && target.clan_id))) return deny();
   }
 
@@ -962,7 +962,7 @@ async function handleCommand(cmd, message, args = []) {
     if (!clanId) return channel.send('Клан не определён: привяжи Discord на сайте или используй канал, привязанный к клану (/link).');
     const events = await fetchActiveGamesService(clanId);
     const next = events
-      .filter(x => new Date(x.starts_at).getTime() >= Date.now() - CHECKIN_AFTER_MS)
+      .filter(x => new Date(x.starts_at).getTime() >= Date.now())
       .sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at))[0];
     if (!next) return channel.send('Ближайших событий нет.');
     const payload = await renderSignupCard(next.id);
@@ -992,7 +992,7 @@ async function handleCommand(cmd, message, args = []) {
     if (!found.length) return channel.send(`Клан «${escArg(clanQuery)}» не найден на сайте. Сначала создай его на сайте.`);
     const clan = found[0];
     const existing = await fetchChannelLinks();
-    for (const l of existing.filter(l => l.channel_id === channelId && l.kind === kind)) {
+    for (const l of existing.filter(l => String(l.channel_id) === String(channelId) && l.kind === kind)) {
       await sbService(`clan_channels?id=eq.${l.id}`, 'DELETE');
     }
     await sbService('clan_channels', 'POST', {
@@ -1016,11 +1016,11 @@ async function handleCommand(cmd, message, args = []) {
     const label = kind === 'events' ? 'событий и заданий' : kind === 'digest' ? 'недельного дайджеста' : 'чата';
     if (!/^[0-9]{10,}$/.test(channelId)) return channel.send(`Не удалось определить ID канала. Укажи его вручную: **/unlink type:${kind} channel_id:<id>**`);
     const links = await fetchChannelLinks();
-    const target = links.filter(l => l.channel_id === channelId && l.kind === kind);
+    const target = links.filter(l => String(l.channel_id) === String(channelId) && l.kind === kind);
     if (!target.length) return channel.send(`Канал <#${channelId}> не привязан к ${label} ни одного клана.`);
     for (const l of target) await sbService(`clan_channels?id=eq.${l.id}`, 'DELETE');
     const after = await fetchChannelLinks();
-    if (after.some(l => l.channel_id === channelId && l.kind === kind)) return channel.send('❌ Не удалось отвязать — попробуй ещё раз.');
+    if (after.some(l => String(l.channel_id) === String(channelId) && l.kind === kind)) return channel.send('❌ Не удалось отвязать — попробуй ещё раз.');
     const names = [...new Set(target.map(l => l.clanName).filter(Boolean))];
     return channel.send(`✅ Канал <#${channelId}> отвязан от ${label}${names.length ? ' клана **' + names.join(', ') + '**' : ''}.`);
   }
@@ -1607,13 +1607,15 @@ async function finishMatchCollect(message) {
     }
   }
   const r = await sbService('matches?select=id', 'POST', row, 'return=representation');
-  if (r && r.error) return message.reply('❌ ' + r.error.message);
+  if (!r) return message.reply('❌ Не удалось создать матч — проверь данные. Если ошибка повторяется, загляни в логи бота.');
+  if (r && r.error) return message.reply('❌ ' + (r.error.message || r.error));
   const mid = (Array.isArray(r) ? (r[0] && r[0].id) : (r && r.id)) || null;
   if (parsed && mid) await saveMatchStats(mid, clan.id, parsed);
   if (mid) {
     const uid = await userIdByDiscord(message.author.id);
     await awardBot(clan.id, uid, 'match', 'match:' + mid, 5);
-    if (String(row.result || '').toLowerCase().includes('побед') || String(row.extra.place) === '1') {
+    const placedFirst = Number(row.place != null ? row.place : (row.extra && row.extra.place)) === 1;
+    if (String(row.result || '').toLowerCase().includes('побед') || placedFirst) {
       await awardBot(clan.id, uid, 'win', 'win:' + mid, 10);
     }
   }
@@ -1659,7 +1661,7 @@ client.on('messageCreate', async (message) => {
   try {
     const chanId = message.channelId || message.channel.id;
     const links = await fetchChannelLinks();
-    const link = links.find((l) => l.channel_id === chanId);
+    const link = links.find((l) => String(l.channel_id) === String(chanId));
     if (link && message.content && !message.content.startsWith('!') && !(await discordAlreadyPosted(message.id))) {
       let userId = null;
       try {

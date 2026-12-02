@@ -197,11 +197,28 @@ async function handleCommand(cmd, message, args = []) {
   if (cmd === 'help' || cmd === 'помощь') {
     return channel.send(
       '🌏 **ClanPulse Бот** в Discord\n' +
-      '- 🔍 **!кланы** — список кланов\n' +
-      '- 📋 **!зона** — активные задания\n' +
-      '- 📈 **!стат** — общая статистика\n' +
-      '- 🗺 **!тактики** — галерея планов\n' +
-      '- ℹ️ **!help** — справка'
+      '**Кланы и данные**\n' +
+      '• /кланы — список кланов\n' +
+      '• /поиск <название> — найти клан\n' +
+      '• /контакт <ник> — клан игрока\n' +
+      '• /профиль <название> — карточка клана и топ\n' +
+      '• /рейтинг — лидеры K/D\n' +
+      '• /стат — статистика площадки\n' +
+      '**События и тактика**\n' +
+      '• /зона — активные задания\n' +
+      '• /события — события кланов\n' +
+      '• /таблицы — архив матчей\n' +
+      '• /тактики — галерея планов\n' +
+      '**Заявки и модерация**\n' +
+      '• /заявки — заявки в кланы\n' +
+      '• /принять <id> · /отклонить <id> — решение по заявке\n' +
+      '• /неподтверждено — матчи без статистики\n' +
+      '• /править <id> <результат> — исправить матч\n' +
+      '• /статистика — сводка недели\n' +
+      '**Интеграция**\n' +
+      '• /чат <id канала> — связать канал с сайтом\n' +
+      '• /матч — автосбор статистики по скриншоту\n' +
+      '• /help — эта справка'
     );
   }
 
@@ -221,7 +238,7 @@ async function handleCommand(cmd, message, args = []) {
   if (cmd === 'матч' || cmd === 'match') {
     const key = message.author.id;
     matchCollect.set(key, {});
-    await channel.send(`ℹ️ Прикрепи скриншот матча — он обязателен, потом напиши **стадия: 1/2/3**.`);
+    await channel.send(`ℹ️ Прикрепи скриншот матча следующим сообщением — он обязателен, потом напиши **стадия: 1/2/3** и результат.`);
     return;
   }
 
@@ -336,6 +353,13 @@ const SLASH = [
   new SlashCommandBuilder().setName('заявки').setDescription('Заявки в кланы'),
   new SlashCommandBuilder().setName('неподтверждено').setDescription('Матчи без подтверждённой статистики'),
   new SlashCommandBuilder().setName('статистика').setDescription('Статистика недели'),
+  new SlashCommandBuilder().setName('контакт').setDescription('Найти клан по нику игрока').addStringOption(o => o.setName('ник').setDescription('Ник игрока').setRequired(true)),
+  new SlashCommandBuilder().setName('профиль').setDescription('Карточка клана и топ-игроки').addStringOption(o => o.setName('название').setDescription('Название клана').setRequired(true)),
+  new SlashCommandBuilder().setName('принять').setDescription('Одобрить заявку').addStringOption(o => o.setName('id').setDescription('ID заявки').setRequired(true)),
+  new SlashCommandBuilder().setName('отклонить').setDescription('Отклонить заявку').addStringOption(o => o.setName('id').setDescription('ID заявки').setRequired(true)),
+  new SlashCommandBuilder().setName('править').setDescription('Исправить результат матча').addStringOption(o => o.setName('id').setDescription('ID матча').setRequired(true)).addStringOption(o => o.setName('результат').setDescription('победа / проигрыш / ничья').setRequired(true)),
+  new SlashCommandBuilder().setName('чат').setDescription('Связать канал Discord с чатом клана').addStringOption(o => o.setName('id').setDescription('ID канала Discord').setRequired(true)),
+  new SlashCommandBuilder().setName('матч').setDescription('Автосбор: скриншот → стадия → матч на сайте'),
 ].map(c => c.toJSON());
 async function registerSlash() {
   if (!config.botToken || !client.application) return;
@@ -607,7 +631,13 @@ client.on('interactionCreate', async interaction => {
   await interaction.deferReply({ ephemeral: false });
   const name = interaction.commandName;
   const args = [];
-  if (name === 'поиск') args.push(interaction.options.getString('название') || '');
+  if (name === 'поиск' || name === 'профиль') args.push(interaction.options.getString('название') || '');
+  if (name === 'контакт') args.push(interaction.options.getString('ник') || '');
+  if (name === 'чат') args.push(interaction.options.getString('id') || '');
+  if (name === 'принять' || name === 'отклонить' || name === 'править') {
+    args.push(interaction.options.getString('id') || '');
+    if (name === 'править') args.push(interaction.options.getString('результат') || '');
+  }
   // Переиспользуем handleCommand через минимальную обёртку «сообщения»
   const fake = {
     channel: {
@@ -623,7 +653,10 @@ client.on('interactionCreate', async interaction => {
     const cmd = name === 'кланы' ? 'кланы' : name === 'зона' ? 'зона' : name === 'стат' ? 'стат'
       : name === 'тактики' ? 'тактики' : name === 'рейтинг' ? 'рейтинг' : name === 'поиск' ? 'поиск'
       : name === 'события' ? 'события' : name === 'таблицы' ? 'таблицы' : name === 'заявки' ? 'заявки'
-      : name === 'неподтверждено' ? 'неподтверждено' : name === 'статистика' ? 'статистика' : 'help';
+      : name === 'неподтверждено' ? 'неподтверждено' : name === 'статистика' ? 'статистика'
+      : name === 'контакт' ? 'контакт' : name === 'профиль' ? 'профиль'
+      : name === 'принять' ? 'принять' : name === 'отклонить' ? 'отклонить' : name === 'править' ? 'править'
+      : name === 'чат' ? 'чат' : name === 'матч' ? 'матч' : 'help';
     await handleCommand(cmd, fake, args);
   } catch (e) {
     await interaction.editReply({ content: '❌ Ошибка: ' + e.message });

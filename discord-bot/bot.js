@@ -457,6 +457,32 @@ async function fetchPulseTotal(clanId, sinceIso) {
   if (rows === null) return null;
   return rows.reduce((s, r) => s + Number(r.points || 0), 0);
 }
+// Явка на прошедших сборах: записался (going) → пришёл (checked_in_at).
+async function fetchAttendance(clanId, sinceIso) {
+  const nowIso = new Date().toISOString();
+  const events = await sbService(`clan_events?select=id&clan_id=eq.${clanId}&starts_at=gte.${sinceIso}&starts_at=lte.${nowIso}&order=starts_at.desc&limit=20`);
+  if (!Array.isArray(events) || !events.length) return [];
+  const ids = events.map(e => e.id).filter(Boolean);
+  if (!ids.length) return [];
+  const rows = await sbService(`event_signups?select=user_id,status,checked_in_at&event_id=in.(${ids.join(',')})&status=eq.going&limit=2000`);
+  if (!Array.isArray(rows)) return null;
+  const names = await fetchMemberNames(clanId);
+  const per = new Map();
+  for (const r of rows) {
+    const a = per.get(r.user_id) || { going: 0, came: 0 };
+    a.going++;
+    if (r.checked_in_at) a.came++;
+    per.set(r.user_id, a);
+  }
+  return [...per.entries()].map(([uid, a]) => ({
+    uid,
+    name: names[uid] || 'Игрок',
+    going: a.going,
+    came: a.came,
+    missed: a.going - a.came,
+    pct: a.going ? Math.round(a.came / a.going * 100) : 0,
+  }));
+}
 async function clanIdForMessage(message) {
   let clanId = await fetchClanIdForDiscordUser(message && message.author && message.author.id);
   if (!clanId && message && message.channelId) {
@@ -724,6 +750,27 @@ async function postWeeklyDigest(force = false) {
         if (cap > 0 && (cap - going) > cap * 0.3) under.push(`${ev.title || 'Событие'} — ${going}/${cap}`);
       }
       if (under.length) fields.push({ name: '🫥 Не хватает людей', value: under.join('\n'), inline: false });
+    }
+    const attendance = await fetchAttendance(link.clan_id, weekAgo);
+    if (Array.isArray(attendance) && attendance.length) {
+      const reliable = attendance.filter(x => x.going >= 2)
+        .sort((a, b) => b.pct - a.pct || b.came - a.came).slice(0, 3);
+      const missed = attendance.filter(x => x.missed > 0)
+        .sort((a, b) => b.missed - a.missed || b.going - a.going).slice(0, 3);
+      if (reliable.length) {
+        fields.push({
+          name: '✅ Явка на сборах',
+          value: reliable.map(x => `${x.name} — ${x.came}/${x.going} (${x.pct}%)`).join('\n'),
+          inline: false,
+        });
+      }
+      if (missed.length) {
+        fields.push({
+          name: '🫥 Записались и не пришли',
+          value: missed.map(x => `${x.name} — ${x.missed} из ${x.going}`).join('\n'),
+          inline: false,
+        });
+      }
     }
     if (Array.isArray(newPlayers) && newPlayers.length) {
       fields.push({ name: '👋 Новые участники', value: newPlayers.map(p => p.nick).join(', '), inline: false });

@@ -2,13 +2,59 @@
 // Команды: !кланы, !зона, !стат, !тактики, !help
 // Данные берутся из Supabase напрямую по REST (публичные view/RPC — без ключей).
 
-const { Client, GatewayIntentBits, EmbedBuilder, TextChannel, REST, Routes, SlashCommandBuilder } = require('discord.js');
+const http = require('http');
+const {
+  Client, GatewayIntentBits, EmbedBuilder, TextChannel,
+  ActionRowBuilder, StringSelectMenuBuilder, ButtonBuilder, ButtonStyle,
+} = require('discord.js');
 
-// Health-check для Render — отвечает на GET /, чтобы free-сервис не усыплялся.
-require('http').createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('ok');
-}).listen(process.env.PORT || 3000, '0.0.0.0');
+const COMMIT = process.env.RENDER_GIT_COMMIT || 'local';
+const STARTED_AT = Date.now();
+const runtimeStatus = {
+  commit: COMMIT,
+  startedAt: new Date(STARTED_AT).toISOString(),
+  ready: false,
+  botTag: null,
+  guilds: [],
+  commands: null,
+  lastError: null,
+};
+let clientRef = null;
+
+// Render Web Service требует HTTP-сервер, который отвечает на health check '/'.
+const PORT = Number(process.env.PORT) || 10000;
+http.createServer(async (req, res) => {
+  if (req.url === '/' || req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+  } else if (req.url === '/status') {
+    const live = clientRef;
+    let clans = null;
+    try {
+      const rows = await sbService('clans?select=id,name&limit=200');
+      clans = Array.isArray(rows) ? rows.map(c => ({ id: c.id, name: c.name })) : rows;
+    } catch (e) { clans = { error: e.message }; }
+    let bindings = null;
+    try { bindings = (await fetchChannelLinks()).map(l => ({ channel_id: l.channel_id, clan: l.clanName, kind: l.kind })); } catch (e) { bindings = { error: e.message }; }
+    const body = JSON.stringify({
+      ...runtimeStatus,
+      uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
+      clans,
+      bindings,
+      live: live ? {
+        ready: live.isReady(),
+        botTag: live.user ? live.user.tag : null,
+        appId: live.application ? live.application.id : null,
+        guilds: live.guilds.cache.map(g => ({ id: g.id, name: g.name })),
+      } : null,
+    }, null, 2);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(body);
+  } else {
+    res.writeHead(404);
+    res.end('not found');
+  }
+}).listen(PORT, '0.0.0.0', () => console.log(`Health server listening on ${PORT} · commit ${COMMIT}`));
 
 const config = {
   botToken: process.env.BOT_TOKEN,
@@ -25,36 +71,100 @@ const SB2 = {
 };
 
 async function sbGet(path) {
-  // SERVICE_ROLE нужен обязательно: после security-миграции anon не может
-  // вызывать is_clan_member / site_stats, а clan_channels виден только service_role.
-  const key = process.env.SUPABASE_SERVICE_ROLE;
-  if (!key) { console.error('SUPABASE_SERVICE_ROLE не задан — мост не сможет читать данные'); return null; }
-  const r = await fetch(SB.base + '/rest/v1/' + path, {
-    headers: { Accept: 'application/vnd.pgrst.object+json', apikey: key, Authorization: 'Bearer ' + key },
-  });
-  return r.json().catch(() => null);
+  // Публичные view/RLS у кланов дергают helper-функции, которые anon-роли недоступны.
+  // Бот — серверный компонент, поэтому читаем теми же service-правами, что и пишем.
+  return sbService(path, 'GET');
 }
 
-async function sbService(path, method = 'POST', body) {
-  const key = process.env.SUPABASE_SERVICE_ROLE;
-  const opts = { method, headers: { 'Content-Type': 'application/json' } };
-  if (key) opts.headers.Authorization = 'Bearer ' + key;
+function serviceKey() {
+  return String(process.env.SUPABASE_SERVICE_ROLE || '')
+    .trim()
+    .replace(/^Bearer\s+/i, '')
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+async function sbService(path, method = 'GET', body, prefer) {
+  const key = serviceKey();
+  const opts = { method, headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10000) };
+  if (key) {
+    opts.headers.apikey = key;
+    opts.headers.Authorization = 'Bearer ' + key;
+  }
   if (body) opts.body = JSON.stringify(body);
-  const r = await fetch(SB.base + '/rest/v1/' + path, opts);
-  return r.json().catch(() => null);
+  if (prefer) opts.headers.Prefer = prefer;
+  try {
+    const r = await fetch(SB.base + '/rest/v1/' + path, opts);
+    if (!r.ok) { console.error('Supabase error', r.status, path, (await r.text()).slice(0, 200)); return null; }
+    return r.status === 204 ? null : await r.json().catch(() => null);
+  } catch (e) {
+    console.error('Supabase request failed', path, e.message);
+    return null;
+  }
+}
+
+// Безопасное описание ключа: без самого значения, только тип/роль/проект.
+function describeKey(key) {
+  if (!key) return { present: false, kind: 'НЕ задан' };
+  const info = { present: true, kind: 'unknown', length: key.length };
+  if (key.startsWith('sb_secret_')) info.kind = 'sb_secret (secret key)';
+  else if (key.startsWith('sb_publishable_')) info.kind = 'sb_publishable (ПУБЛИЧНЫЙ ключ, не service role)';
+  else if (key.startsWith('eyJ')) {
+    info.kind = 'jwt';
+    try {
+      const payload = JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8'));
+      info.role = payload.role;
+      info.ref = payload.ref;
+      info.exp = payload.exp ? new Date(payload.exp * 1000).toISOString().slice(0, 10) : null;
+    } catch { info.kind = 'jwt (не удалось разобрать)'; }
+  }
+  return info;
+}
+
+async function sbProbe(path) {
+  const key = serviceKey();
+  const opts = { method: 'GET', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10000) };
+  if (key) {
+    opts.headers.apikey = key;
+    opts.headers.Authorization = 'Bearer ' + key;
+  }
+  try {
+    const r = await fetch(SB.base + '/rest/v1/' + path, opts);
+    return { status: r.status, body: (await r.text()).slice(0, 240) };
+  } catch (e) {
+    return { status: 0, body: e.message.slice(0, 240) };
+  }
 }
 
 async function fetchClans() {
-  const r = await sbGet('clan_directory?limit=50');
-  return r && Array.isArray(r) ? r : [];
+  // Сайт читает clan_directory, бот раньше — clans. Берём оба источника,
+  // чтобы список совпадал с сайтом и не терял кланы из view.
+  const [base, dir] = await Promise.all([
+    sbService('clans?select=*&limit=200'),
+    sbService('clan_directory?select=*&limit=200'),
+  ]);
+  const map = new Map();
+  for (const arr of [base, dir]) {
+    if (!Array.isArray(arr)) continue;
+    for (const c of arr) {
+      if (!c || !c.id) continue;
+      const prev = map.get(c.id) || {};
+      const merged = { ...prev };
+      for (const [k, v] of Object.entries(c)) if (v !== null && v !== undefined) merged[k] = v;
+      map.set(c.id, merged);
+    }
+  }
+  return [...map.values()].filter(c => c.name);
 }
 
 async function fetchActiveGames() {
   const r = await sbGet('clan_events?select=id,clan_id,title,starts_at,kind&order=starts_at.asc');
   return r && Array.isArray(r) ? r : [];
 }
-async function fetchActiveGamesService() {
-  const r = await sbService('clan_events?select=id,clan_id,title,starts_at,kind&order=starts_at.asc');
+async function fetchActiveGamesService(clanId) {
+  const filter = clanId ? `&clan_id=eq.${clanId}` : '';
+  const r = await sbService(`clan_events?select=id,clan_id,title,starts_at,kind&order=starts_at.asc${filter}`);
   return r && Array.isArray(r) ? r : [];
 }
 // Доп. запросы: рейтинги/поиск/контакты/события/история
@@ -69,16 +179,48 @@ async function fetchLeaderboardForClan(clanId) {
   return (r || []).filter(x => !clanId || x.clan_id === clanId).slice(0, 50);
 }
 async function fetchClansByName(q) {
-  const r = await sbService('clan_directory?select=id,name,min_gear_level,tier,about&limit=50');
-  const qn = normNick(q);
-  return (r || []).filter(x => normNick(x.name).includes(qn));
+  const needle = String(q || '').trim();
+  if (!needle) return [];
+  const qn = normNick(needle);
+  const pattern = `*${encodeURIComponent(needle)}*`;
+  const found = new Map();
+  for (const table of ['clans', 'clan_directory']) {
+    const r = await sbService(`${table}?select=*&name=ilike.${pattern}&limit=20`);
+    if (Array.isArray(r)) for (const c of r) if (c && c.id && c.name) found.set(c.id, c);
+  }
+  if (found.size) return [...found.values()];
+  const all = await fetchClans();
+  return all.filter(x => normNick(x.name).includes(qn));
 }
 async function fetchClanByPlayer(nick) {
   const r = await sbService('players?select=nick,clan_id&limit=500');
   const p = (r || []).find(x => normNick(x.nick).includes(normNick(nick)));
   if (!p || !p.clan_id) return null;
-  const c = await sbService('clan_directory?select=id,name&id=eq.' + p.clan_id);
+  const c = await sbService('clans?select=id,name&id=eq.' + p.clan_id);
   return c && c[0] ? c[0] : null;
+}
+async function fetchClanIdForDiscordUser(discordId) {
+  if (!discordId) return null;
+  const r = await sbService(`players?select=clan_id&discord_id=eq.${discordId}&limit=1`);
+  return r && r[0] ? r[0].clan_id : null;
+}
+async function userIdByDiscord(discordId) {
+  if (!discordId) return null;
+  const r = await sbService(`players?select=user_id&discord_id=eq.${discordId}&limit=1`);
+  return r && r[0] ? r[0].user_id : null;
+}
+async function isPlatformAdminByDiscord(discordId) {
+  const uid = await userIdByDiscord(discordId);
+  if (!uid) return false;
+  const r = await sbService(`platform_admins?select=user_id&user_id=eq.${uid}&limit=1`);
+  return !!(r && r.length);
+}
+async function canManageClanByDiscord(discordId, clanId) {
+  if (!clanId) return false;
+  const uid = await userIdByDiscord(discordId);
+  if (!uid) return false;
+  const r = await sbService(`clan_members?select=role&clan_id=eq.${clanId}&user_id=eq.${uid}&limit=1`);
+  return !!(r && r.length && ['owner', 'officer'].includes(r[0].role));
 }
 async function fetchEvents() {
   const r = await sbService('clan_events?select=id,clan_id,title,starts_at,kind,location&order=starts_at.asc&limit=20');
@@ -98,10 +240,11 @@ async function gatherStats() {
   saveBridgeState();
 }
 async function statDigest() {
-  const ch = await fetchChannelLinks();
-  if (!ch.length) return;
+  const all = await fetchChannelLinks();
+  const target = all.find(l => l.kind === 'events') || all.find(l => l.kind === 'chat');
+  if (!target) return;
   const msg = `📊 **Статистика на этой неделе**\n- Матчей собрано: ${statState.matches}\n- Не распознано скриншотов: ${statState.parseFail}`;
-  await postToDiscord(ch[0].channel_id, msg);
+  await postToDiscord(target.channel_id, msg);
   statState.matches = 0; statState.parseFail = 0;
 }
 // ── Block B: разбор нераспознанных скриншотов ──
@@ -109,40 +252,114 @@ async function repostUnrecognizedDigest() {
   const ms = await sbService('matches?select=id,played_at,clan_id,extra&order=played_at.desc&limit=30');
   const rows = (ms || []).filter(m => !m || !m.extra || m.extra.source !== 'recognized');
   if (!rows.length) return;
-  const ch = await fetchChannelLinks();
-  if (!ch.length) return;
+  const all = await fetchChannelLinks();
+  const target = all.find(l => l.kind === 'events') || all.find(l => l.kind === 'chat');
+  if (!target) return;
   const lines = rows.slice(0, 8).map(m => `- ${new Date(m.played_at).toLocaleDateString('ru')} — матч \`${m.id}\``).join('\n');
-  await postToDiscord(ch[0].channel_id, `🔍 **Матчи без статистики**\n${lines}`);
+  await postToDiscord(target.channel_id, `🔍 **Матчи без статистики**\n${lines}`);
 }
+const mskParts = iso => {
+  const f = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+  const parts = Object.fromEntries(f.formatToParts(new Date(iso)).map(x => [x.type, x.value]));
+  return { date: `${parts.day}.${parts.month}`, time: `${parts.hour}:${parts.minute}` };
+};
+const shiftIso = (iso, minutes) => new Date(new Date(iso).getTime() + minutes * 60000).toISOString();
 async function postEventsDigest() {
-  const games = await fetchActiveGamesService();
-  if (!games.length) return;
-  const links = await fetchChannelLinks();
+  const all = await fetchChannelLinks();
+  const events = all.filter(l => l.kind === 'events');
+  // Пока не создана привязка событий — шлём в чат, чтобы не потерять рассылки.
+  const links = events.length ? events : all.filter(l => l.kind === 'chat');
   if (!links.length) return;
-  const chanId = links[0].channel_id;
-  const e = embed({ title: '⚡ ClanPulse — события', description: games.slice(0, 10).map((t) => `- **${t.title}** (${new Date(t.starts_at).toLocaleString('ru')})`).join('\n') });
-  await postToDiscord(chanId, e).catch(() => null);
+  for (const link of links) {
+    const games = await fetchActiveGamesService(link.clan_id);
+    if (!games.length) continue;
+    const title = '⚡ ClanPulse — события' + (link.clanName ? ` · ${link.clanName}` : '');
+    // Skip if an identical digest is already among recent channel messages (restarts, 6h timer).
+    let recent = [];
+    try {
+      const r = await fetch(`https://discord.com/api/v10/channels/${link.channel_id}/messages?limit=20`, {
+        headers: { Authorization: 'Bot ' + config.botToken },
+      });
+      if (r.ok) recent = await r.json();
+    } catch (_) {}
+    const alreadyPosted = m => String(m.content || '').includes(title)
+      || (m.embeds || []).some(e => String(e.title || '').includes(title));
+    if (Array.isArray(recent) && recent.some(alreadyPosted)) continue;
+    const now = Date.now();
+    const upcoming = games.filter(t => new Date(t.starts_at).getTime() >= now - 3600000)
+      .slice().sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at));
+    // Only one game per day: a tournament wins over a brawl.
+    const perDay = new Map();
+    for (const t of upcoming) {
+      const p = mskParts(t.starts_at);
+      const isTour = t.kind === 'tournament' || /турнир|турик/i.test(String(t.title || ''));
+      const cur = perDay.get(p.date);
+      if (!cur || (isTour && !cur.isTour)) perDay.set(p.date, { t, p, isTour });
+    }
+    const fields = [...perDay.entries()].slice(0, 10).map(([date, x]) => ({
+      name: `${x.isTour ? '🏆' : '⚔️'} ${String(x.t.title || 'Событие')} · ${date}`,
+      value: x.isTour
+        ? `Сбор **${mskParts(shiftIso(x.t.starts_at, -30)).time}** → начало **${x.p.time}** МСК`
+        : `Начало **${x.p.time}** МСК`,
+    }));
+    if (!fields.length) continue;
+    const e = embed({ title, description: 'Ближайшие игры клана · время МСК', fields });
+    await postToDiscord(link.channel_id, { content: '@everyone', embeds: [e.toJSON()], allowed_mentions: { parse: ['everyone'] } }).catch(() => null);
+    if (upcoming.length) await postEventSignupCard(link.channel_id, upcoming[0].id).catch(() => null);
+  }
+}
+
+async function postDailyDigest() {
+  const links = (await fetchChannelLinks()).filter(l => l.kind === 'events');
+  if (!links.length) return;
+  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  for (const link of links) {
+    const ms = await sbService(`matches?select=id,result,place,extra&clan_id=eq.${link.clan_id}&played_at=gte.${since}&limit=100`);
+    const rows = Array.isArray(ms) ? ms : [];
+    if (!rows.length) continue;
+    const wins = rows.filter(m => String(m.result || '').toLowerCase().includes('побед') || m.place === 1).length;
+    const title = '📊 ClanPulse — сводка дня' + (link.clanName ? ` · ${link.clanName}` : '');
+    const e = embed({
+      title,
+      description: `Боёв за сутки: **${rows.length}**\nПобед: **${wins}**\nВинрейт: **${Math.round(wins / rows.length * 100)}%**`,
+    });
+    await postToDiscord(link.channel_id, { embeds: [e.toJSON()] }).catch(() => null);
+  }
 }
 
 async function fetchStats() {
   const r = await sbGet('rpc/site_stats');
   return r && typeof r === 'object' ? r : null;
 }
+// В clan_channels тип привязки хранится в префиксе name: "chat::", "events::" или "digest::".
+// Старые строки без префикса считаются чатом (обратная совместимость).
+function parseChannelLink(row) {
+  const raw = String(row.name || '');
+  const m = raw.match(/^(chat|events|digest)::([\s\S]*)$/);
+  if (m) return { ...row, kind: m[1], clanName: m[2] };
+  return { ...row, kind: 'chat', clanName: raw };
+}
 async function fetchChannelLinks() {
-  const r = await sbGet('clan_channels?order=created_at.asc');
-  return r && Array.isArray(r) ? r : [];
+  const r = await sbGet('clan_channels?select=id,clan_id,channel_id,name,created_at&order=created_at.asc');
+  return (Array.isArray(r) ? r : []).map(parseChannelLink);
 }
-async function fetchUnpostedSiteMessages() {
-  // Сайт пишет source='site' БЕЗ channel_id — ищем именно их
-  const r = await sbGet('clan_messages?select=id,body,created_at,clan_id&source=eq.site&order=created_at.asc&limit=50');
-  return (r && Array.isArray(r)) ? r : [];
+async function fetchUnpostedSiteMessages(clanIds) {
+  const ids = [...new Set((clanIds || []).map(String))];
+  // clan_id is required to match the message to a linked Discord channel.
+  const rows = await sbGet('clan_messages?select=id,clan_id,body,created_at,author_name,author_avatar,reply_to&source=eq.site&order=created_at.asc&limit=200');
+  const out = Array.isArray(rows) ? rows : [];
+  const wanted = out.filter(m => m && ids.includes(String(m.clan_id)));
+  return wanted;
 }
-async function postToDiscord(channelId, body) {
+async function postToDiscord(channelId, body, mentions) {
   if (!config.botToken) return null;
+  const payload = (body && typeof body === 'object' && !Array.isArray(body))
+    ? (typeof body.toJSON === 'function' ? { embeds: [body.toJSON()] } : body)
+    : { content: String(body == null ? '' : body), allowed_mentions: mentions || { parse: [] } };
   const r = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bot ' + config.botToken },
-    body: JSON.stringify({ content: body, allowedMentions: { parse: [] } }),
+    body: JSON.stringify(payload),
   });
   return r.json().catch(() => null);
 }
@@ -152,10 +369,469 @@ async function fetchGallery() {
   return r && Array.isArray(r) ? r : [];
 }
 
+const MAP_NAMES = { berdovka: 'Малая Бердовка', hvoiny: 'Хвойный', nizina: 'Низина' };
+async function fetchOpenPolls(clanId) {
+  const filter = clanId ? `&clan_id=eq.${clanId}` : '';
+  const r = await sbService(`clan_polls?select=id,clan_id,question,options,status,closes_at&status=eq.open${filter}&order=created_at.desc&limit=10`);
+  return Array.isArray(r) ? r : [];
+}
+async function fetchMapStats() {
+  const r = await sbService('matches?select=id,result,place,extra&order=played_at.desc&limit=300');
+  const rows = Array.isArray(r) ? r : [];
+  const out = new Map();
+  for (const m of rows) {
+    const map = m.extra && m.extra.map;
+    if (!map) continue;
+    const o = out.get(map) || { map, n: 0, w: 0 };
+    o.n++;
+    if (String(m.result || '').toLowerCase().includes('побед') || m.place === 1) o.w++;
+    out.set(map, o);
+  }
+  return [...out.values()].sort((a, b) => b.n - a.n);
+}
+async function fetchGalleryForMap(map) {
+  const key = Object.keys(MAP_NAMES).find(k => k === map || MAP_NAMES[k].toLowerCase() === String(map).toLowerCase()) || map;
+  const r = await sbGet(`tactics_gallery?select=title,map_key,author_id&map_key=eq.${encodeURIComponent(key)}&order=created_at.desc&limit=10`);
+  return Array.isArray(r) ? r : [];
+}
+
 const embed = (e) => new EmbedBuilder(e).setColor('#5865f2').setTimestamp();
+
+// ── Wave 1: Пульс клана и сборы на ивенты ──────────────────────────────────
+const EVENT_ROLE_FALLBACK = [
+  { role: 'Штурм', capacity: 4 },
+  { role: 'Снайпер', capacity: 2 },
+  { role: 'Поддержка', capacity: 2 },
+  { role: 'Разведка', capacity: 2 },
+];
+const fmtPulse = n => Number(n || 0).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
+const CHECKIN_BEFORE_MS = 3 * 3600e3;
+const CHECKIN_AFTER_MS = 2 * 3600e3;
+
+function weekStartMskIso() {
+  const msk = new Date(Date.now() + 3 * 3600e3);
+  const day = (msk.getUTCDay() + 6) % 7;
+  const start = Date.UTC(msk.getUTCFullYear(), msk.getUTCMonth(), msk.getUTCDate() - day) - 3 * 3600e3;
+  return new Date(start).toISOString();
+}
+function seasonStartMskIso() {
+  return new Date(new Date(weekStartMskIso()).getTime() - 49 * 864e5).toISOString();
+}
+function mskStamp(iso) {
+  return new Date(iso).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+async function fetchMemberNames(clanId) {
+  const [pl, cm] = await Promise.all([
+    sbService(`players?select=user_id,nick,active&clan_id=eq.${clanId}&limit=500`),
+    sbService(`clan_members?select=user_id,display_name&clan_id=eq.${clanId}&limit=500`),
+  ]);
+  const names = {};
+  for (const p of (pl || [])) if (p.user_id && p.active !== false) names[p.user_id] = p.nick;
+  for (const m of (cm || [])) if (m.user_id && !names[m.user_id]) names[m.user_id] = m.display_name || 'Игрок';
+  return names;
+}
+async function fetchPulseRows(clanId, sinceIso, max = 10000) {
+  const page = 1000, out = [];
+  for (let offset = 0; offset < max; offset += page) {
+    const rows = await sbService(`activity_events?select=user_id,points&clan_id=eq.${clanId}&created_at=gte.${sinceIso}&order=created_at.desc&limit=${page}&offset=${offset}`);
+    if (!Array.isArray(rows)) return null;
+    out.push(...rows);
+    if (rows.length < page) break;
+  }
+  return out;
+}
+async function fetchPulseRank(clanId, sinceIso, limit = 5) {
+  const rows = await fetchPulseRows(clanId, sinceIso);
+  if (rows === null) return null;
+  const totals = new Map();
+  for (const r of rows) totals.set(r.user_id, (totals.get(r.user_id) || 0) + Number(r.points || 0));
+  const names = await fetchMemberNames(clanId);
+  return [...totals.entries()]
+    .map(([uid, pts]) => ({ uid, name: names[uid] || 'Игрок', pts }))
+    .filter(x => x.pts > 0)
+    .sort((a, b) => b.pts - a.pts)
+    .slice(0, limit);
+}
+async function fetchPulseTotal(clanId, sinceIso) {
+  const rows = await fetchPulseRows(clanId, sinceIso);
+  if (rows === null) return null;
+  return rows.reduce((s, r) => s + Number(r.points || 0), 0);
+}
+async function clanIdForMessage(message) {
+  let clanId = await fetchClanIdForDiscordUser(message && message.author && message.author.id);
+  if (!clanId && message && message.channelId) {
+    const links = await fetchChannelLinks();
+    const link = links.find(l => String(l.channel_id) === String(message.channelId));
+    clanId = link && link.clan_id;
+  }
+  return clanId;
+}
+async function pulseForDiscordUser(discordId) {
+  const clanId = await fetchClanIdForDiscordUser(discordId);
+  if (!clanId) return null;
+  const userId = await userIdByDiscord(discordId);
+  if (!userId) return { noUser: true };
+  const [week, season] = await Promise.all([
+    fetchPulseRank(clanId, weekStartMskIso(), 500),
+    fetchPulseRank(clanId, seasonStartMskIso(), 500),
+  ]);
+  if (week === null || season === null) return { missing: true };
+  const w = week.find(x => x.uid === userId);
+  const s = season.find(x => x.uid === userId);
+  const breakdown = await sbService(`activity_events?select=kind,points&clan_id=eq.${clanId}&user_id=eq.${userId}&created_at=gte.${weekStartMskIso()}&limit=500`);
+  return {
+    clanId, userId,
+    weekPts: w ? w.pts : 0,
+    weekRank: w ? week.findIndex(x => x.uid === userId) + 1 : 0,
+    weekCount: week.length,
+    seasonPts: s ? s.pts : 0,
+    seasonRank: s ? season.findIndex(x => x.uid === userId) + 1 : 0,
+    breakdown: Array.isArray(breakdown) ? breakdown : [],
+  };
+}
+async function getEventCardData(eventId) {
+  const ev = await sbService(`clan_events?select=id,clan_id,title,starts_at,kind,location,note&id=eq.${encodeURIComponent(eventId)}&limit=1`);
+  if (!Array.isArray(ev) || !ev.length) return null;
+  const event = ev[0];
+  const [sl, sg] = await Promise.all([
+    sbService(`event_slots?select=role,capacity&event_id=eq.${event.id}&order=created_at.asc`),
+    sbService(`event_signups?select=user_id,role,status,checked_in_at,created_at&event_id=eq.${event.id}&order=created_at.asc`),
+  ]);
+  let slots = Array.isArray(sl) ? sl : [];
+  if (!slots.length) slots = EVENT_ROLE_FALLBACK.map(s => ({ ...s }));
+  return { event, slots, signups: Array.isArray(sg) ? sg : [], names: await fetchMemberNames(event.clan_id) };
+}
+async function renderSignupCard(eventId) {
+  const data = await getEventCardData(eventId);
+  if (!data) return null;
+  const { event, slots, signups, names } = data;
+  const fields = slots.slice(0, 10).map(s => {
+    const going = signups.filter(x => x.role === s.role && x.status === 'going');
+    const wl = signups.filter(x => x.role === s.role && x.status === 'waitlist');
+    const list = going.map(x => names[x.user_id] || 'игрок').slice(0, 10).join(', ');
+    return {
+      name: `${s.role} · ${going.length}/${s.capacity}${wl.length ? ` · очередь ${wl.length}` : ''}`,
+      value: list ? list.slice(0, 1000) : '—',
+      inline: false,
+    };
+  });
+  const e = embed({
+    title: `🎯 Сбор: ${event.title || 'Событие'}`,
+    description: `${mskStamp(event.starts_at)} МСК${event.location ? ` · ${event.location}` : ''}${event.note ? `\n${String(event.note).slice(0, 300)}` : ''}`,
+    fields,
+    footer: { text: `event:${event.id}` },
+  });
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId('evrole:' + event.id)
+    .setPlaceholder('Выбрать роль и записаться')
+    .addOptions(slots.slice(0, 25).map(s => {
+      const going = signups.filter(x => x.role === s.role && x.status === 'going').length;
+      const free = Math.max(0, Number(s.capacity || 0) - going);
+      return {
+        label: String(s.role).slice(0, 100),
+        description: `Свободно ${free} из ${s.capacity}`,
+        value: String(s.role).slice(0, 100),
+      };
+    }));
+  const t = new Date(event.starts_at).getTime();
+  const open = Date.now() >= t - CHECKIN_BEFORE_MS && Date.now() <= t + CHECKIN_AFTER_MS;
+  const row2 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('evcheckin:' + event.id).setLabel('Я в игре').setEmoji('✅').setStyle(ButtonStyle.Success).setDisabled(!open),
+    new ButtonBuilder().setCustomId('evdecline:' + event.id).setLabel('Не смогу').setStyle(ButtonStyle.Secondary),
+  );
+  return { embeds: [e.toJSON()], components: [new ActionRowBuilder().addComponents(menu), row2], allowed_mentions: { parse: [] } };
+}
+async function recentChannelMessages(channelId, limit = 20) {
+  try {
+    const r = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages?limit=${limit}`, {
+      headers: { Authorization: 'Bot ' + config.botToken },
+    });
+    if (!r.ok) return [];
+    const j = await r.json();
+    return Array.isArray(j) ? j : [];
+  } catch (_) { return []; }
+}
+async function postEventSignupCard(channelId, eventId, force = false) {
+  if (!channelId || !eventId) return;
+  bridgeState.eventCards = bridgeState.eventCards || {};
+  const cardKey = 'card:' + eventId;
+  if (!force && bridgeState.eventCards[cardKey] && Date.now() - bridgeState.eventCards[cardKey] < 12 * 3600e3) return;
+  if (!force) {
+    const recent = await recentChannelMessages(channelId, 20);
+    const marked = recent.some(m => (m.embeds || []).some(e => String((e.footer && e.footer.text) || '').includes(`event:${eventId}`)));
+    if (marked) return;
+  }
+  const payload = await renderSignupCard(eventId);
+  if (!payload) return;
+  const sent = await postToDiscord(channelId, payload).catch(() => null);
+  if (sent && sent.id) {
+    bridgeState.eventCards[cardKey] = Date.now();
+    saveBridgeState();
+  }
+}
+async function upsertRsvpForUser(eventId, userId, answer) {
+  return sbService('event_rsvps?on_conflict=event_id,user_id', 'POST', {
+    event_id: eventId, user_id: userId, answer, updated_at: new Date().toISOString(),
+  }, 'resolution=merge-duplicates,return=minimal');
+}
+async function refreshEventWaitlist(eventId) {
+  const [sl, sg] = await Promise.all([
+    sbService(`event_slots?select=role,capacity&event_id=eq.${eventId}`),
+    sbService(`event_signups?select=user_id,role,status,created_at&event_id=eq.${eventId}&order=created_at.asc`),
+  ]);
+  if (!Array.isArray(sl) || !Array.isArray(sg)) return;
+  for (const slot of sl) {
+    let going = sg.filter(x => x.role === slot.role && x.status === 'going').length;
+    const waitlist = sg.filter(x => x.role === slot.role && x.status === 'waitlist');
+    for (const x of waitlist) {
+      if (going >= Number(slot.capacity || 0)) break;
+      await sbService(`event_signups?event_id=eq.${eventId}&user_id=eq.${x.user_id}`, 'PATCH', { status: 'going', updated_at: new Date().toISOString() });
+      going++;
+    }
+  }
+}
+async function joinEventForUser(eventId, userId, role) {
+  const ev = await sbService(`clan_events?select=id,clan_id,starts_at&id=eq.${encodeURIComponent(eventId)}&limit=1`);
+  if (!Array.isArray(ev) || !ev.length) return { error: 'Событие не найдено.' };
+  const event = ev[0];
+  const mem = await sbService(`clan_members?select=role&clan_id=eq.${event.clan_id}&user_id=eq.${userId}&limit=1`);
+  if (!Array.isArray(mem) || !mem.length) return { error: 'Вы не участник этого клана на сайте.' };
+  const [sl, sg] = await Promise.all([
+    sbService(`event_slots?select=role,capacity&event_id=eq.${event.id}`),
+    sbService(`event_signups?select=user_id,role,status&event_id=eq.${event.id}`),
+  ]);
+  const slots = (Array.isArray(sl) && sl.length) ? sl : EVENT_ROLE_FALLBACK.map(s => ({ ...s }));
+  const target = slots.find(s => String(s.role) === String(role)) || slots[0];
+  const signs = Array.isArray(sg) ? sg : [];
+  const mine = signs.find(s => String(s.user_id) === String(userId));
+  const goingOthers = signs.filter(s => s.role === target.role && s.status === 'going' && String(s.user_id) !== String(userId)).length;
+  const takesSpot = !mine || mine.status !== 'going' || mine.role !== target.role;
+  const status = takesSpot && goingOthers >= Number(target.capacity || 99) ? 'waitlist' : 'going';
+  const saved = await sbService('event_signups?on_conflict=event_id,user_id', 'POST', {
+    event_id: event.id, user_id: userId, role: target.role, status, updated_at: new Date().toISOString(),
+  }, 'resolution=merge-duplicates,return=representation');
+  if (!Array.isArray(saved)) return { error: 'Не удалось записаться. Проверь миграцию supabase/pulse_wave1.sql.' };
+  await upsertRsvpForUser(event.id, userId, 'yes');
+  await refreshEventWaitlist(event.id);
+  return { status, role: target.role, event };
+}
+async function declineEventForUser(eventId, userId) {
+  const ev = await sbService(`clan_events?select=id,clan_id&id=eq.${encodeURIComponent(eventId)}&limit=1`);
+  if (!Array.isArray(ev) || !ev.length) return { error: 'Событие не найдено.' };
+  const mine = await sbService(`event_signups?select=role&event_id=eq.${eventId}&user_id=eq.${userId}&limit=1`);
+  const role = (Array.isArray(mine) && mine[0] && mine[0].role) || 'any';
+  const saved = await sbService('event_signups?on_conflict=event_id,user_id', 'POST', {
+    event_id: eventId, user_id: userId, role, status: 'declined', updated_at: new Date().toISOString(),
+  }, 'resolution=merge-duplicates,return=representation');
+  if (!Array.isArray(saved)) return { error: 'Не удалось отменить запись.' };
+  await upsertRsvpForUser(eventId, userId, 'no');
+  await refreshEventWaitlist(eventId);
+  return { ok: true };
+}
+async function checkinEventForUser(eventId, userId) {
+  const ev = await sbService(`clan_events?select=id,clan_id,starts_at&id=eq.${encodeURIComponent(eventId)}&limit=1`);
+  if (!Array.isArray(ev) || !ev.length) return { error: 'Событие не найдено.' };
+  const t = new Date(ev[0].starts_at).getTime();
+  if (Date.now() < t - CHECKIN_BEFORE_MS) return { error: 'Чек-ин откроется за 3 часа до старта.' };
+  if (Date.now() > t + CHECKIN_AFTER_MS) return { error: 'Чек-ин уже закрыт.' };
+  const mine = await sbService(`event_signups?select=role,status,checked_in_at&event_id=eq.${eventId}&user_id=eq.${userId}&limit=1`);
+  if (!Array.isArray(mine) || !mine.length || mine[0].status !== 'going') return { error: 'Сначала запишитесь на событие.' };
+  if (mine[0].checked_in_at) return { error: 'Чек-ин уже отмечен.' };
+  await sbService(`event_signups?event_id=eq.${eventId}&user_id=eq.${userId}`, 'PATCH', { checked_in_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+  await upsertRsvpForUser(eventId, userId, 'yes');
+  return { ok: true };
+}
+async function awardBot(clanId, userId, kind, refId, points) {
+  if (!clanId || !userId) return;
+  await sbService('activity_events', 'POST', {
+    clan_id: clanId, user_id: userId, kind, points, ref_id: refId,
+    meta: { source: 'discord' }, created_at: new Date().toISOString(),
+  }, 'resolution=ignore-duplicates,return=minimal');
+}
+async function handleEventComponent(interaction, action, eventId, role) {
+  await interaction.deferUpdate().catch(() => {});
+  const userId = await userIdByDiscord(interaction.user.id);
+  if (!userId) {
+    return interaction.followUp({ content: 'Привяжи Discord к профилю на сайте (Профиль → Discord), чтобы записываться.', ephemeral: true }).catch(() => {});
+  }
+  let result;
+  if (action === 'join') result = await joinEventForUser(eventId, userId, role);
+  else if (action === 'checkin') result = await checkinEventForUser(eventId, userId);
+  else result = await declineEventForUser(eventId, userId);
+  const note = result && result.error ? `❌ ${result.error}`
+    : action === 'join' ? (result.status === 'waitlist' ? `🕒 Мест нет — вы в листе ожидания (${result.role}).` : `✅ Вы записаны: ${result.role}.`)
+    : action === 'checkin' ? '✅ Чек-ин отмечен. +10 к Пульсу.'
+    : 'Вы отказались от участия.';
+  await interaction.followUp({ content: note, ephemeral: true }).catch(() => {});
+  const payload = await renderSignupCard(eventId);
+  if (payload) await interaction.editReply(payload).catch(() => {});
+}
+async function postWeeklyDigest(force = false) {
+  const msk = new Date(Date.now() + 3 * 3600e3);
+  const dateKey = msk.toISOString().slice(0, 10);
+  if (!force && !(msk.getUTCDay() === 1 && msk.getUTCHours() >= 10)) return;
+  const links = (await fetchChannelLinks()).filter(l => l.kind === 'digest' && l.clan_id);
+  if (!links.length) return;
+  const byClan = new Map();
+  for (const l of links) if (!byClan.has(l.clan_id)) byClan.set(l.clan_id, l);
+  const weekStart = weekStartMskIso();
+  const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString();
+  for (const link of byClan.values()) {
+    const key = link.clan_id + ':' + dateKey;
+    if (!force && bridgeState.digests && bridgeState.digests[key]) continue;
+    const marker = 'digest:' + dateKey;
+    if (!force) {
+      const recent = await recentChannelMessages(link.channel_id, 30);
+      const already = recent.some(m => (m.embeds || []).some(e => String((e.footer && e.footer.text) || '').includes(marker)));
+      if (already) {
+        bridgeState.digests = bridgeState.digests || {};
+        bridgeState.digests[key] = true;
+        saveBridgeState();
+        continue;
+      }
+    }
+    const [top, events, newPlayers, treasury] = await Promise.all([
+      fetchPulseRank(link.clan_id, weekStart, 3),
+      sbService(`clan_events?select=id,title,starts_at,kind&clan_id=eq.${link.clan_id}&starts_at=gte.${new Date().toISOString()}&order=starts_at.asc&limit=3`),
+      sbService(`players?select=nick,joined_at&clan_id=eq.${link.clan_id}&joined_at=gte.${weekAgo}&active=eq.true&order=joined_at.desc&limit=5`),
+      sbService(`clan_treasury?select=kind,amount,reason,player_nick,created_at&clan_id=eq.${link.clan_id}&created_at=gte.${weekAgo}&order=created_at.desc&limit=50`),
+    ]);
+    const fields = [];
+    fields.push({
+      name: '🏆 Пульс недели',
+      value: top === null ? 'Модуль Пульса ещё не включён — примените supabase/pulse_wave1.sql.'
+        : top.length ? top.map((x, i) => `${['🥇', '🥈', '🥉'][i]} **${x.name}** — ${fmtPulse(x.pts)}`).join('\n')
+        : 'Пока нет очков.',
+      inline: false,
+    });
+    const evRows = Array.isArray(events) ? events : [];
+    if (evRows.length) {
+      fields.push({
+        name: '📅 Ближайшие события',
+        value: evRows.map(ev => `• ${mskStamp(ev.starts_at)} МСК — ${ev.title || 'Событие'}`).join('\n'),
+        inline: false,
+      });
+      const under = [];
+      for (const ev of evRows) {
+        const [sl, sg] = await Promise.all([
+          sbService(`event_slots?select=role,capacity&event_id=eq.${ev.id}`),
+          sbService(`event_signups?select=role,status&event_id=eq.${ev.id}`),
+        ]);
+        const slots = (Array.isArray(sl) && sl.length) ? sl : EVENT_ROLE_FALLBACK;
+        const signs = Array.isArray(sg) ? sg : [];
+        const cap = slots.reduce((s, x) => s + Number(x.capacity || 0), 0);
+        const going = signs.filter(x => x.status === 'going').length;
+        if (cap > 0 && (cap - going) > cap * 0.3) under.push(`${ev.title || 'Событие'} — ${going}/${cap}`);
+      }
+      if (under.length) fields.push({ name: '🫥 Не хватает людей', value: under.join('\n'), inline: false });
+    }
+    if (Array.isArray(newPlayers) && newPlayers.length) {
+      fields.push({ name: '👋 Новые участники', value: newPlayers.map(p => p.nick).join(', '), inline: false });
+    }
+    const trRows = Array.isArray(treasury) ? treasury : [];
+    if (trRows.length) {
+      const sum = kind => trRows.filter(x => x.kind === kind).reduce((s, x) => s + Number(x.amount || 0), 0);
+      fields.push({
+        name: '💰 Казна за неделю',
+        value: `Приход: +${sum('income')}\nРасход: −${sum('expense')}\nШтрафы: ${sum('fine')}`,
+        inline: false,
+      });
+    }
+    const e = embed({
+      title: '📬 Итоги недели · ClanPulse' + (link.clanName ? ' · ' + link.clanName : ''),
+      description: 'Автоматический дайджест: Пульс, ивенты, новички и казна.',
+      fields,
+      footer: { text: `ClanPulse · ${marker}` },
+    });
+    const sent = await postToDiscord(link.channel_id, { embeds: [e.toJSON()] }).catch(() => null);
+    if (!sent || !sent.id) continue;
+    bridgeState.digests = bridgeState.digests || {};
+    bridgeState.digests[key] = true;
+    saveBridgeState();
+  }
+}
 
 async function handleCommand(cmd, message, args = []) {
   const channel = message.channel;
+  const did = message && message.author && message.author.id;
+  const deny = () => channel.send('⛔ Недостаточно прав. Команда доступна администраторам платформы или лидеру/офицеру соответствующего клана с привязанным Discord-аккаунтом.');
+
+  // Административные команды — только для платформа-админов.
+  if (['debug', 'decide'].includes(cmd) && !(await isPlatformAdminByDiscord(did))) return deny();
+
+  // Правка матча — админ или лидер/офицер клана, к которому относится матч.
+  if (cmd === 'fix' && !(await isPlatformAdminByDiscord(did))) {
+    const mr = await sbService(`matches?select=clan_id&id=eq.${encodeURIComponent(String(args[0] || ''))}&limit=1`);
+    if (!(await canManageClanByDiscord(did, mr && mr[0] && mr[0].clan_id))) return deny();
+  }
+
+  // Привязка/отвязка каналов — только ответственные за клан.
+  if ((cmd === 'link' || cmd === 'чат') && !(await isPlatformAdminByDiscord(did))) {
+    const found = await fetchClansByName(String(args[0] || '').trim());
+    if (!(await canManageClanByDiscord(did, found[0] && found[0].id))) return deny();
+  }
+  if (cmd === 'unlink' && !(await isPlatformAdminByDiscord(did))) {
+    let kind = 'chat';
+    let chId;
+    if (['chat', 'events', 'digest'].includes(args[0])) {
+      kind = args[0];
+      chId = String(args[1] || message.channelId || '');
+    } else {
+      chId = String(args[0] || message.channelId || '');
+    }
+    const links = await fetchChannelLinks();
+    const target = links.find(l => String(l.channel_id) === String(chId) && l.kind === kind);
+    if (!(await canManageClanByDiscord(did, target && target.clan_id))) return deny();
+  }
+
+  if (cmd === 'debug') {
+    const key = describeKey(serviceKey());
+    const urlRef = (() => { try { return new URL(SB.base).hostname.split('.')[0]; } catch { return '?'; } })();
+    const probe = async (p) => { const r = await sbProbe(p); return `${r.status} ${r.body}`; };
+    const clans = await probe('clans?select=id,name&limit=1');
+    const members = await probe('clan_members?select=clan_id&limit=1');
+    const dir = await probe('clan_directory?select=id&limit=1');
+    const allClans = await fetchClans();
+    const names = allClans.map(c => c.name).filter(Boolean);
+    const namesLine = names.length ? `${names.length}: ${names.join(', ').slice(0, 700)}` : '0';
+    const perms = [...client.guilds.cache.values()].map(g => `${g.name}: ${g.members && g.members.me && g.members.permissions ? g.members.permissions.bitfield.toString(2) : 'n/a'}`).join(', ');
+    const chatLinks = (await fetchChannelLinks()).filter(l => l.kind === 'chat');
+    const chatLines = [];
+    for (const l of chatLinks) {
+      chatLines.push(`канал ${l.channel_id} · клан ${l.clanName || l.clan_id} · kind=${l.kind}`);
+      const rr = await fetch(`https://discord.com/api/v10/channels/${l.channel_id}/messages?limit=5`, { headers: { Authorization: 'Bot ' + process.env.BOT_TOKEN } });
+      chatLines.push(`  [Discord fetch ${l.channel_id}] status=${rr.status}`);
+      const ll = await rr.json().catch(() => null);
+      if (Array.isArray(ll)) {
+        for (const m of ll.filter(m => m.author && !m.author.bot).slice(0, 5)) chatLines.push(`  [MSG ${m.id}] ${String(m.content || '')}`);
+      }
+    }
+    const pending = await fetchUnpostedSiteMessages([...new Set(chatLinks.map(l => l.clan_id))]);
+    const pendingLines = pending.map(p => `  [Сайт ${p.id}] ${String(p.body || '').slice(0, 120)}`);
+    const chatClanId = chatLinks.length ? chatLinks[0].clan_id : null;
+    let msgRows = [];
+    if (chatClanId) {
+      const msgs = await sbGet(`clan_messages?select=id,body,source,discord_msg_id,created_at&clan_id=eq.${chatClanId}&order=created_at.desc&limit=20`);
+      msgRows = Array.isArray(msgs) ? msgs : [];
+    }
+    const msgLines = msgRows.map(m => `- [${m.source || '?'}] ${String(m.body || '').slice(0, 80)} (discord_msg_id=${m.discord_msg_id || '—'})`);
+    const debugText = [
+      '🔧 **Диагностика Supabase**',
+      `- URL: ${SB.base} (ref ${urlRef})`,
+      `- SERVICE_ROLE: ${key.present ? 'задан' : 'НЕ задан'} · ${key.kind}`,
+      (key.role ? ` · role=${key.role}` : '') + (key.ref ? ` · ref=${key.ref}` : '') + (key.exp ? ` · exp=${key.exp}` : '') + (key.length ? ` · длина=${key.length}` : ''),
+      `- Кланы: ${namesLine}`,
+      `- clans: ${clans}`,
+      `- clan_members: ${members}`,
+      `- clan_directory: ${dir}`,
+      `- Bot perms: ${perms}`,
+      `- Привязки чата:\n${chatLines.map(x => `- ${x}`).join('\n')}`,
+      `- Последние Discord-сообщения в чатах:\n${chatLines.filter(x => x.startsWith('  [MSG ')).join('\n') || '- (нет)'}`,
+      `- Сообщения clan_messages (ближайшие 20):\n${msgLines.join('\n') || '- (нет)'}`,
+      `- Ожидают отправки в Discord: ${pendingLines.join('\n') || '- (нет)'}`,
+    ].join('\n');
+    return channel.send(String(debugText).slice(0, 1800));
+  }
 
   if (cmd === 'кланы' || cmd === 'clans') {
     const data = await fetchClans();
@@ -194,51 +870,165 @@ async function handleCommand(cmd, message, args = []) {
     return channel.send({ embeds: [e] });
   }
 
+  if (cmd === 'опросы' || cmd === 'polls') {
+    const clanId = await fetchClanIdForDiscordUser(message.author.id);
+    const polls = await fetchOpenPolls(clanId);
+    const e = embed({
+      title: '🗳 Открытые опросы' + (clanId ? ' вашего клана' : ' кланов'),
+      description: polls.length ? polls.slice(0, 10).map(p => `**${p.question}**\n${(Array.isArray(p.options) ? p.options : []).map((o, i) => `${i + 1}. ${o}`).join('\n')}`).join('\n\n') : 'Открытых опросов нет.',
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'карты' || cmd === 'maps') {
+    const rows = await fetchMapStats();
+    const e = embed({
+      title: '🗺 Статистика по картам',
+      description: rows.length ? rows.slice(0, 12).map(r => `**${MAP_NAMES[r.map] || r.map}** — ${r.n} боёв, побед ${r.w} (${Math.round(r.w / r.n * 100)}%)`).join('\n') : 'Карты в боях ещё не указаны.',
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'план' || cmd === 'plan') {
+    const map = String(args[0] || '').trim();
+    if (!map) return channel.send('Укажи карту: **/plan Хвойный**');
+    const plans = await fetchGalleryForMap(map);
+    const e = embed({
+      title: `📐 Тактики: ${MAP_NAMES[map] || map}`,
+      description: plans.length ? plans.map(g => `- **${g.title || 'Без названия'}**${g.author_id ? ` <@${g.author_id}>` : ''}`).join('\n') : 'Для этой карты планов пока нет.',
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'ближайшие' || cmd === 'next') {
+    const events = await fetchEvents();
+    const now = Date.now();
+    const upcoming = events.filter(x => new Date(x.starts_at).getTime() > now).sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at)).slice(0, 5);
+    const e = embed({
+      title: '📅 Ближайшие события',
+      description: upcoming.length ? upcoming.map(x => `- **${x.title || 'Событие'}** — ${new Date(x.starts_at).toLocaleString('ru')}${x.kind ? ` (${x.kind})` : ''}`).join('\n') : 'Ближайших событий нет.',
+    });
+    const sent = await channel.send({ embeds: [e] });
+    const clanId = await clanIdForMessage(message);
+    if (clanId) {
+      const mine = (await fetchActiveGamesService(clanId))
+        .filter(x => new Date(x.starts_at).getTime() > now)
+        .sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at))[0];
+      if (mine) {
+        const payload = await renderSignupCard(mine.id);
+        if (payload) await channel.send(payload).catch(() => null);
+      }
+    }
+    return sent;
+  }
+
+  if (cmd === 'топ' || cmd === 'top') {
+    const clanId = await clanIdForMessage(message);
+    if (!clanId) return channel.send('Клан не определён: привяжи Discord на сайте или используй канал, привязанный к клану (/link).');
+    const [top, total] = await Promise.all([
+      fetchPulseRank(clanId, weekStartMskIso(), 5),
+      fetchPulseTotal(clanId, weekStartMskIso()),
+    ]);
+    if (top === null || total === null) return channel.send('Пульс ещё не включён — примени **supabase/pulse_wave1.sql** в Supabase → SQL Editor.');
+    const e = embed({
+      title: '🏆 Пульс клана · неделя',
+      description: top.length
+        ? top.map((x, i) => `${['🥇', '🥈', '🥉'][i] || (i + 1) + '.'} **${x.name}** — ${fmtPulse(x.pts)}`).join('\n')
+        : 'На этой неделе очков пока нет.',
+      footer: { text: `Командная цель: ${fmtPulse(total)} / 500 очков` },
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'я' || cmd === 'me') {
+    const st = await pulseForDiscordUser(message.author.id);
+    if (!st) return channel.send('Клан не определён: привяжи Discord на сайте или используй канал, привязанный к клану (/link).');
+    if (st.noUser) return channel.send('Discord не привязан к игроку на сайте. Открой Профиль → Discord и укажи свой ID.');
+    if (st.missing) return channel.send('Пульс ещё не включён — примени **supabase/pulse_wave1.sql** в Supabase → SQL Editor.');
+    const KIND = { match: 'Матчи', win: 'Победы', rsvp: 'RSVP', checkin: 'Check-in', tactic: 'Тактики', chat: 'Чат', recruit: 'Рекрутинг', manual: 'Вручную' };
+    const byKind = new Map();
+    for (const r of st.breakdown) byKind.set(r.kind, (byKind.get(r.kind) || 0) + Number(r.points || 0));
+    const lines = [...byKind.entries()].filter(([, p]) => p > 0).map(([k, p]) => `• ${KIND[k] || k}: ${fmtPulse(p)}`).join('\n');
+    const e = embed({
+      title: '📈 Мой вклад в Пульс',
+      description: `Неделя: **${fmtPulse(st.weekPts)}** очков${st.weekRank ? ` · место #${st.weekRank} из ${st.weekCount}` : ''}\nСезон (8 недель): **${fmtPulse(st.seasonPts)}**${st.seasonRank ? ` · место #${st.seasonRank}` : ''}`,
+      fields: lines ? [{ name: 'Из чего сложилось', value: lines, inline: false }] : [],
+    });
+    return channel.send({ embeds: [e] });
+  }
+
+  if (cmd === 'сбор' || cmd === 'event') {
+    const clanId = await clanIdForMessage(message);
+    if (!clanId) return channel.send('Клан не определён: привяжи Discord на сайте или используй канал, привязанный к клану (/link).');
+    const events = await fetchActiveGamesService(clanId);
+    const next = events
+      .filter(x => new Date(x.starts_at).getTime() >= Date.now())
+      .sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at))[0];
+    if (!next) return channel.send('Ближайших событий нет.');
+    const payload = await renderSignupCard(next.id);
+    if (!payload) return channel.send('Не удалось открыть карточку события. Проверь миграцию **supabase/pulse_wave1.sql**.');
+    return channel.send(payload);
+  }
+
   if (cmd === 'help' || cmd === 'помощь') {
-    return channel.send(
-      '🌏 **ClanPulse Бот** в Discord\n' +
-      '**Кланы и данные**\n' +
-      '• /кланы — список кланов\n' +
-      '• /поиск <название> — найти клан\n' +
-      '• /контакт <ник> — клан игрока\n' +
-      '• /профиль <название> — карточка клана и топ\n' +
-      '• /рейтинг — лидеры K/D\n' +
-      '• /стат — статистика площадки\n' +
-      '**События и тактика**\n' +
-      '• /зона — активные задания\n' +
-      '• /события — события кланов\n' +
-      '• /таблицы — архив матчей\n' +
-      '• /тактики — галерея планов\n' +
-      '**Заявки и модерация**\n' +
-      '• /заявки — заявки в кланы\n' +
-      '• /принять <id> · /отклонить <id> — решение по заявке\n' +
-      '• /неподтверждено — матчи без статистики\n' +
-      '• /править <id> <результат> — исправить матч\n' +
-      '• /статистика — сводка недели\n' +
-      '**Интеграция**\n' +
-      '• /чат <id канала> — связать канал с сайтом\n' +
-      '• /матч — автосбор статистики по скриншоту\n' +
-      '• /help — эта справка'
-    );
+    const lines = SLASH_COMMANDS.map(c => `• **/${c.name}** — ${CMD_HELP[c.name] || c.description}`).join('\n');
+    return channel.send('🌏 **ClanPulse Бот** — все slash-команды:\n' + lines + '\n\n⛔ Админские команды доступны только администраторам платформы.');
   }
 
   if (cmd === 'чат' || cmd === 'link') {
-    const id = args[0];
-    if (!id || !/^[0-9]{10,}$/.test(id)) return channel.send('Используйте: **!чат <id_канала_дискорд> [название_клана]**');
-    // Привязываем канал к клану по названию (или к единственному/первому клану)
-    const clans = await sbGet('clan_directory?select=id,name');
-    let clan = null;
-    if (args[1]) clan = (clans || []).find(c => c.name.toLowerCase() === args[1].toLowerCase());
-    if (!clan) clan = clans && clans[0];
-    if (!clan) return channel.send('На сайте нет ни одного клана — создайте клан.');
-    await sbService('clan_channels', 'POST', { channel_id: id, clan_id: clan.id, name: clan.name, created_at: new Date().toISOString() });
-    return channel.send(`Канал **${id}** связан с кланом **${clan.name}** — сообщения будут приходить на сайт.`);
+    const clanQuery = String(args[0] || '').trim();
+    let kind = 'chat';
+    let channelId;
+    if (['chat', 'events', 'digest'].includes(args[1])) {
+      kind = args[1];
+      channelId = String(args[2] || message.channelId || '').trim();
+    } else {
+      channelId = String(args[1] || message.channelId || '').trim();
+    }
+    const label = kind === 'events' ? 'события и задания' : kind === 'digest' ? 'недельный дайджест' : 'чат клана';
+    if (!clanQuery) return channel.send('Укажи клан: **/link clan:<название> type:<Чат|События>**');
+    if (!/^[0-9]{10,}$/.test(channelId)) return channel.send(`Не удалось определить ID канала. Укажи его вручную: **/link clan:<название> type:${kind} channel_id:<id>**`);
+    const found = await fetchClansByName(clanQuery);
+    if (!found.length) return channel.send(`Клан «${escArg(clanQuery)}» не найден на сайте. Сначала создай его на сайте.`);
+    const clan = found[0];
+    const existing = await fetchChannelLinks();
+    for (const l of existing.filter(l => String(l.channel_id) === String(channelId) && l.kind === kind)) {
+      await sbService(`clan_channels?id=eq.${l.id}`, 'DELETE');
+    }
+    await sbService('clan_channels', 'POST', {
+      name: `${kind}::${clan.name}`,
+      clan_id: clan.id,
+      channel_id: channelId,
+      created_at: new Date().toISOString(),
+    });
+    return channel.send(`✅ Канал <#${channelId}> привязан к клану **${escArg(clan.name)}** для **${label}**.`);
+  }
+
+  if (cmd === 'отвязать' || cmd === 'unlink') {
+    let kind = 'chat';
+    let channelId;
+    if (['chat', 'events', 'digest'].includes(args[0])) {
+      kind = args[0];
+      channelId = String(args[1] || message.channelId || '').trim();
+    } else {
+      channelId = String(args[0] || message.channelId || '').trim();
+    }
+    const label = kind === 'events' ? 'событий и заданий' : kind === 'digest' ? 'недельного дайджеста' : 'чата';
+    if (!/^[0-9]{10,}$/.test(channelId)) return channel.send(`Не удалось определить ID канала. Укажи его вручную: **/unlink type:${kind} channel_id:<id>**`);
+    const links = await fetchChannelLinks();
+    const target = links.filter(l => String(l.channel_id) === String(channelId) && l.kind === kind);
+    if (!target.length) return channel.send(`Канал <#${channelId}> не привязан к ${label} ни одного клана.`);
+    for (const l of target) await sbService(`clan_channels?id=eq.${l.id}`, 'DELETE');
+    const after = await fetchChannelLinks();
+    if (after.some(l => String(l.channel_id) === String(channelId) && l.kind === kind)) return channel.send('❌ Не удалось отвязать — попробуй ещё раз.');
+    const names = [...new Set(target.map(l => l.clanName).filter(Boolean))];
+    return channel.send(`✅ Канал <#${channelId}> отвязан от ${label}${names.length ? ' клана **' + names.join(', ') + '**' : ''}.`);
   }
 
   if (cmd === 'матч' || cmd === 'match') {
     const key = message.author.id;
     matchCollect.set(key, {});
-    await channel.send(`ℹ️ Прикрепи скриншот матча следующим сообщением — он обязателен, потом напиши **стадия: 1/2/3** и результат.`);
+    await channel.send(`ℹ️ Прикрепи скриншот матча — он обязателен, потом напиши **стадия: 1/2/3**.`);
     return;
   }
 
@@ -249,10 +1039,10 @@ async function handleCommand(cmd, message, args = []) {
     return channel.send({ embeds: [e] });
   }
   if (cmd === 'рейтинг' || cmd === 'rating') {
-    const d = await sbService('clan_directory?limit=5');
-    const clanId = d && d[0] ? d[0].id : null;
+    const clanId = await fetchClanIdForDiscordUser(message.author.id);
     const stats = await fetchLeaderboardForClan(clanId);
-    const e = embed({ title: `🏆 Лидеры рейтинга (первый активный клан)`, description: stats.slice(0, 15).map((s, i) => `${i + 1}. **#${s.player_id}** — ${s.kills}K / ${s.deaths}D / ${s.assists}P`).join('\n') || 'Нет данных.' });
+    const scope = clanId ? 'рейтинг вашего клана' : 'общий рейтинг';
+    const e = embed({ title: `🏆 ${scope}`, description: stats.slice(0, 15).map((s, i) => `${i + 1}. **#${s.player_id}** — ${s.kills}K / ${s.deaths}D / ${s.assists}P`).join('\n') || 'Нет данных.' });
     return channel.send({ embeds: [e] });
   }
 
@@ -285,7 +1075,7 @@ async function handleCommand(cmd, message, args = []) {
     }
     const r = await sbService(`matches?select=id&id=eq.${id}`);
     if (!r || !r.length) return channel.send('Матч не найден.');
-    await sbService('matches', 'PATCH', { id, result, team_score: 0 });
+    await sbService('matches', 'PATCH', { id, result });
     await sbService(`match_stats?match_id=eq.${id}`, 'PATCH', { confirmed: true });
     return channel.send(`✅ Матч \`${id}\` исправлен: ${result}, подтверждено.`);
   }
@@ -332,41 +1122,167 @@ function escArg(s) {
   return r.slice(0, 200);
 }
 
-return channel.send(`Неизвестная команда: \`${cmd}\`. Напишите \`!help\`.`);
+return channel.send(`Неизвестная команда: \`${cmd}\`. Напишите \`/help\`.`);
 }
 
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+// ── Защита от падения процесса: любые необработанные ошибки логируем, а не убиваем бота ──
+process.on('unhandledRejection', (reason) => { console.error('[ClanPulse][unhandledRejection]', reason); });
+process.on('uncaughtException', (err) => { console.error('[ClanPulse][uncaughtException]', err); });
+
+const client = new Client({ intents: [
+  GatewayIntentBits.Guilds,
+  GatewayIntentBits.GuildMessages,
+] });
+clientRef = client;
+
+// Slash-команды не требуют привилегированного Message Content Intent.
+const SLASH_COMMANDS = [
+  { name: 'help', description: 'Справка по командам' },
+  { name: 'debug', description: 'Диагностика доступа к Supabase' },
+  { name: 'clans', description: 'Список кланов' },
+  { name: 'zone', description: 'Активные задания / зона' },
+  { name: 'stats', description: 'Общая статистика площадки' },
+  { name: 'tactics', description: 'Галерея тактик' },
+  { name: 'link', description: 'Привязать канал к клану', options: [
+    { name: 'clan', description: 'Название клана с сайта', type: 3, required: true },
+    { name: 'type', description: 'Что привязываем (по умолчанию — чат)', type: 3, required: false, choices: [
+      { name: 'Чат клана', value: 'chat' },
+      { name: 'События и задания', value: 'events' },
+      { name: 'Недельный дайджест', value: 'digest' },
+    ] },
+    { name: 'channel_id', description: 'ID канала (по умолчанию — текущий)', type: 3, required: false },
+  ] },
+  { name: 'unlink', description: 'Отвязать канал от клана', options: [
+    { name: 'type', description: 'Что отвязываем (по умолчанию — чат)', type: 3, required: false, choices: [
+      { name: 'Чат клана', value: 'chat' },
+      { name: 'События и задания', value: 'events' },
+      { name: 'Недельный дайджест', value: 'digest' },
+    ] },
+    { name: 'channel_id', description: 'ID канала (по умолчанию — текущий)', type: 3, required: false },
+  ] },
+  { name: 'match', description: 'Начать сбор матча по скриншоту' },
+  { name: 'apps', description: 'Заявки в кланы' },
+  { name: 'rating', description: 'Топ игроков клана' },
+  { name: 'search', description: 'Поиск клана', options: [{ name: 'query', description: 'Название клана', type: 3, required: true }] },
+  { name: 'contact', description: 'Найти клан по нику игрока', options: [{ name: 'nick', description: 'Ник игрока', type: 3, required: true }] },
+  { name: 'unconfirmed', description: 'Матчи без подтверждённой статистики' },
+  { name: 'fix', description: 'Исправить результат матча', options: [
+    { name: 'match_id', description: 'ID матча', type: 3, required: true },
+    { name: 'result', description: 'победа / проигрыш / ничья', type: 3, required: true },
+  ] },
+  { name: 'week', description: 'Статистика недели' },
+  { name: 'events', description: 'События кланов' },
+  { name: 'polls', description: 'Открытые опросы клана' },
+  { name: 'maps', description: 'Статистика по картам' },
+  { name: 'plan', description: 'Тактики под карту', options: [{ name: 'map', description: 'Название карты', type: 3, required: true }] },
+  { name: 'next', description: 'Ближайшие события' },
+  { name: 'event', description: 'Сбор на ближайший ивент: запись и check-in' },
+  { name: 'top', description: 'Топ Пульса клана за неделю' },
+  { name: 'me', description: 'Мой вклад в Пульс клана' },
+  { name: 'matches', description: 'Таблица матчей' },
+  { name: 'profile', description: 'Профиль клана', options: [{ name: 'clan', description: 'Название клана', type: 3, required: true }] },
+  { name: 'decide', description: 'Принять или отклонить заявку', options: [
+    { name: 'app_id', description: 'ID заявки', type: 3, required: true },
+    { name: 'accept', description: 'true = принять, false = отклонить', type: 5, required: true },
+  ] },
+];
+const CMD_HELP = {
+  help: 'справка по всем командам', debug: 'диагностика доступа (только админ)', clans: 'список кланов',
+  zone: 'активные задания и зона', stats: 'общая статистика площадки', tactics: 'галерея тактик',
+  link: 'привязать канал к клану: чат / события / дайджест (лидер/офицер)', unlink: 'отвязать канал (лидер/офицер)',
+  match: 'сбор матча по скриншоту', apps: 'заявки в кланы', rating: 'топ игроков клана',
+  search: 'поиск клана', contact: 'клан по нику игрока', unconfirmed: 'матчи без подтверждённой статистики',
+  fix: 'исправить результат матча (лидер/офицер)', week: 'статистика недели', events: 'события кланов',
+  polls: 'открытые опросы клана', maps: 'статистика по картам', plan: 'тактики под карту',
+  next: 'ближайшие события', matches: 'таблица матчей', profile: 'профиль клана',
+  event: 'карточка сбора на ивент', top: 'топ Пульса за неделю', me: 'мой вклад в Пульс',
+  decide: 'принять/отклонить заявку (только админ)',
+};
+const SLASH_MAP = {
+  help: 'help', debug: 'debug', clans: 'кланы', zone: 'зона', stats: 'стат', tactics: 'тактики',
+  link: 'чат', unlink: 'отвязать', match: 'матч', apps: 'заявки', rating: 'рейтинг', search: 'поиск',
+  contact: 'контакт', unconfirmed: 'неподтверждено', fix: 'править', week: 'статистика',
+  events: 'события', matches: 'таблицы', profile: 'профиль',
+  polls: 'опросы', maps: 'карты', plan: 'план', next: 'ближайшие',
+  event: 'сбор', top: 'топ', me: 'я',
+};
+
+// Глобальные команды Discord может кэшировать до часа. Дополнительно регистрируем
+// их в каждом сервере — guild-команды появляются сразу.
+let registrationState = null;
+async function registerSlashCommands() {
+  if (!client.application) return;
+  const result = { at: new Date().toISOString(), global: null, guilds: {}, error: null, names: SLASH_COMMANDS.map(c => c.name) };
+  try {
+    // Глобальные и guild-команды с одинаковыми именами показываются в Discord дублями.
+    // Оставляем только guild-команды — они появляются сразу и не дублируются.
+    const cleared = await client.application.commands.set([]);
+    result.global = 0;
+    console.log('Глобальные slash-команды очищены, используются guild-команды:', cleared.size);
+  } catch (e) {
+    result.error = 'global: ' + e.message;
+    console.error('Глобальная регистрация slash-команд не удалась:', e.message);
+  }
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const guildCmds = await guild.commands.set(SLASH_COMMANDS);
+      result.guilds[guild.id] = { name: guild.name, count: guildCmds.size };
+      console.log(`Slash-команды зарегистрированы в сервере «${guild.name}» (${guild.id}):`, guildCmds.size);
+    } catch (e) {
+      result.guilds[guild.id] = { name: guild.name, error: e.message };
+      console.error(`Slash-команды НЕ зарегистрированы в сервере «${guild.name}» (${guild.id}):`, e.message);
+    }
+  }
+  registrationState = result;
+  runtimeStatus.commands = result;
+  runtimeStatus.lastError = result.error;
+}
+
+client.on('guildCreate', async guild => {
+  console.log(`Бот добавлен на сервер «${guild.name}» (${guild.id})`);
+  runtimeStatus.guilds = client.guilds.cache.map(g => ({ id: g.id, name: g.name }));
+  try {
+    const cmds = await guild.commands.set(SLASH_COMMANDS);
+    console.log(`Slash-команды зарегистрированы в сервере «${guild.name}»:`, cmds.size);
+    if (registrationState) registrationState.guilds[guild.id] = { name: guild.name, count: cmds.size };
+    runtimeStatus.commands = registrationState;
+  } catch (e) {
+    console.error(`Slash-команды НЕ зарегистрированы в сервере «${guild.name}»:`, e.message);
+  }
 });
 
-// ── Регистрация слэш-команд ──────────────────────────────────────────────
-const SLASH = [
-  new SlashCommandBuilder().setName('help').setDescription('Справка по командам ClanPulse'),
-  new SlashCommandBuilder().setName('кланы').setDescription('Список кланов'),
-  new SlashCommandBuilder().setName('зона').setDescription('Активные события и турниры'),
-  new SlashCommandBuilder().setName('стат').setDescription('Общая статистика площадки'),
-  new SlashCommandBuilder().setName('тактики').setDescription('Галерея тактик'),
-  new SlashCommandBuilder().setName('рейтинг').setDescription('Лидеры K/D клана'),
-  new SlashCommandBuilder().setName('поиск').setDescription('Поиск клана').addStringOption(o => o.setName('название').setDescription('Название клана').setRequired(true)),
-  new SlashCommandBuilder().setName('события').setDescription('Список событий кланов'),
-  new SlashCommandBuilder().setName('таблицы').setDescription('Архив матчей'),
-  new SlashCommandBuilder().setName('заявки').setDescription('Заявки в кланы'),
-  new SlashCommandBuilder().setName('неподтверждено').setDescription('Матчи без подтверждённой статистики'),
-  new SlashCommandBuilder().setName('статистика').setDescription('Статистика недели'),
-  new SlashCommandBuilder().setName('контакт').setDescription('Найти клан по нику игрока').addStringOption(o => o.setName('ник').setDescription('Ник игрока').setRequired(true)),
-  new SlashCommandBuilder().setName('профиль').setDescription('Карточка клана и топ-игроки').addStringOption(o => o.setName('название').setDescription('Название клана').setRequired(true)),
-  new SlashCommandBuilder().setName('принять').setDescription('Одобрить заявку').addStringOption(o => o.setName('id').setDescription('ID заявки').setRequired(true)),
-  new SlashCommandBuilder().setName('отклонить').setDescription('Отклонить заявку').addStringOption(o => o.setName('id').setDescription('ID заявки').setRequired(true)),
-  new SlashCommandBuilder().setName('править').setDescription('Исправить результат матча').addStringOption(o => o.setName('id').setDescription('ID матча').setRequired(true)).addStringOption(o => o.setName('результат').setDescription('победа / проигрыш / ничья').setRequired(true)),
-  new SlashCommandBuilder().setName('чат').setDescription('Связать канал Discord с чатом клана').addStringOption(o => o.setName('id').setDescription('ID канала Discord').setRequired(true)),
-  new SlashCommandBuilder().setName('матч').setDescription('Автосбор: скриншот → стадия → матч на сайте'),
-].map(c => c.toJSON());
-async function registerSlash() {
-  if (!config.botToken || !client.application) return;
-  const rest = new REST({ version: '10' }).setToken(config.botToken);
-  try { await rest.put(Routes.applicationCommands(client.application.id), { body: SLASH }); console.log('Слэш-команды зарегистрированы:', SLASH.length); }
-  catch (e) { console.error('registerSlash error:', e.message); }
-}
+client.on('interactionCreate', async interaction => {
+  if (interaction.isStringSelectMenu() && interaction.customId.startsWith('evrole:')) {
+    return handleEventComponent(interaction, 'join', interaction.customId.slice('evrole:'.length), interaction.values[0]);
+  }
+  if (interaction.isButton()) {
+    const [action, ...rest] = interaction.customId.split(':');
+    const eventId = rest.join(':');
+    if (action === 'evcheckin' && eventId) return handleEventComponent(interaction, 'checkin', eventId);
+    if (action === 'evdecline' && eventId) return handleEventComponent(interaction, 'decline', eventId);
+  }
+  if (!interaction.isChatInputCommand()) return;
+  // Discord ждёт ответа максимум 3 секунды — сразу откладываем и отвечаем редактированием.
+  await interaction.deferReply().catch(() => {});
+  const name = interaction.commandName;
+  const cmd = name === 'decide' ? (interaction.options.getBoolean('accept') ? 'принять' : 'отклонить') : (SLASH_MAP[name] || name);
+  const args = [];
+  for (const o of interaction.options.data) {
+    if (o.name === 'accept') continue;
+    args.push(String(o.value));
+  }
+  const fake = {
+    channel: { send: async payload => interaction.deferred ? interaction.editReply(payload) : interaction.reply(payload) },
+    author: { id: interaction.user.id },
+    channelId: interaction.channelId,
+  };
+  try { await handleCommand(cmd, fake, args); }
+  catch (e) {
+    console.error('Slash command failed', name, e);
+    const text = '❌ ' + e.message;
+    if (interaction.deferred) await interaction.editReply(text).catch(() => {}); else await interaction.reply(text).catch(() => {});
+  }
+});
 
 // ── Автосбор статистики матчей (турнир-стадия) ──────────────────────────
 // Команда: !матч → бот ожидает скриншот → бот спрашивает стадию (1/2/3) и результат → создаёт матч на сайте.
@@ -376,9 +1292,18 @@ const dumpCmdHelper = async (cmd, args, message) => {
 };
 client.on('messageUpdate', async () => {});
 
-client.on('ready', () => {
-  console.log('Бот ' + client.user.tag + ' готов');
-  registerSlash();
+client.on('clientReady', async () => {
+  console.log('Бот ' + client.user.tag + ' готов · commit ' + COMMIT);
+  runtimeStatus.ready = true;
+  runtimeStatus.botTag = client.user.tag;
+  runtimeStatus.guilds = client.guilds.cache.map(g => ({ id: g.id, name: g.name }));
+  console.log('Серверы бота:', runtimeStatus.guilds.map(g => `${g.name} (${g.id})`).join(', ') || 'бот не добавлен ни на один сервер');
+  if (!client.guilds.cache.size) {
+    console.log('Пригласите бота: https://discord.com/oauth2/authorize?client_id=' + (client.application && client.application.id) + '&permissions=248832&scope=bot%20applications.commands');
+  }
+  await registerSlashCommands();
+  backfillDiscordAuthors();
+  setInterval(backfillDiscordAuthors, 5 * 60 * 1000);
 
   // Рассылка активных заданий раз в 6 часов
   setInterval(async () => {
@@ -395,6 +1320,12 @@ client.on('ready', () => {
   // Посты событий/турниров в привязанные каналы раз в 6 часов
   setInterval(postEventsDigest, 6 * 3600 * 1000);
   postEventsDigest();
+  // Ежедневная сводка боёв в привязанные каналы событий.
+  setInterval(postDailyDigest, 24 * 3600 * 1000);
+  setTimeout(postDailyDigest, 60 * 1000);
+  // Недельный дайджест: проверяем каждые 30 минут; отправка — понедельник после 10:00 МСК.
+  setInterval(() => postWeeklyDigest().catch(e => console.error('Weekly digest failed', e)), 30 * 60 * 1000);
+  setTimeout(() => postWeeklyDigest().catch(() => {}), 2 * 60 * 1000);
   // Оптимистичная статистика + разбор нераспознанных раз в 7 дней
   setInterval(async () => { await gatherStats(); await statDigest(); await repostUnrecognizedDigest(); }, 7 * 24 * 3600 * 1000);
   setTimeout(async () => { await gatherStats(); await statDigest(); await repostUnrecognizedDigest(); }, 7 * 24 * 3600 * 1000);
@@ -405,12 +1336,15 @@ client.on('ready', () => {
 // Дискорд → сайт: сообщения из привязанных каналов вставляются в clan_messages (source='discord').
 
 // ── Мост двунаправленного чата + синхронизация заявок ──────────────────
-const bridgeState = { apps: {}, seenMsgIds: {} };
+const bridgeState = { apps: {}, seenMsgIds: {}, reactions: {}, lastReactions: 0, digests: {}, eventCards: {} };
 function loadBridgeState() {
   try {
     const s = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, 'bridge_state.json'), 'utf8'));
     if (s && s.apps) Object.assign(bridgeState.apps, s.apps);
     if (s && s.seenMsgIds) Object.assign(bridgeState.seenMsgIds, s.seenMsgIds);
+    if (s && s.reactions) Object.assign(bridgeState.reactions, s.reactions);
+    if (s && s.digests) Object.assign(bridgeState.digests, s.digests);
+    if (s && s.eventCards) Object.assign(bridgeState.eventCards, s.eventCards);
   } catch {}
 }
 function saveBridgeState() {
@@ -419,10 +1353,22 @@ function saveBridgeState() {
 loadBridgeState();
 
 async function bridgePoll() {
-  const links = await fetchChannelLinks();
+  // Чатовый мост работает только с привязками чата; события ходят отдельно.
+  const links = (await fetchChannelLinks()).filter(l => l.kind === 'chat');
   if (!links.length) return;
-  const byChannel = new Map(links.map((l) => [l.channel_id, l.id]));
+  if (!bridgeState.lastReactions || Date.now() - bridgeState.lastReactions > 120000) {
+    bridgeState.lastReactions = Date.now();
+    syncSiteReactions().catch(() => {});
+  }
+  const byChannel = new Map(links.map((l) => [l.channel_id, l]));
   const chanIds = [...byChannel.keys()];
+  // One query instead of one per message: message IDs and reply map.
+  const prior = await sbService('clan_messages?select=id,discord_msg_id&discord_msg_id=not.is.null&limit=500');
+  const priorRows = Array.isArray(prior) ? prior : [];
+  const discordBySiteId = Object.fromEntries(priorRows.map(r => [r.id, r.discord_msg_id]));
+  const siteIdByDiscord = Object.fromEntries(priorRows.map(r => [r.discord_msg_id, r.id]));
+  const seenDiscordIds = new Set(priorRows.map(r => r.discord_msg_id));
+  const discordUserCache = new Map();
 
   // Сайт → Discord
   // Заявки: новые записи clan_applications — постим в канал
@@ -438,50 +1384,141 @@ async function bridgePoll() {
       if (app.status !== seen) {
         bridgeState.apps[app.id] = app.status;
         if (chanIds.length) {
-          await postToDiscord(chanIds[0], `📋 **Заявка ${app.id}** — ${app.clan_name} (${app.status})`);
+          const link = links.find(l => l.clanName === app.clan_name) || links[0];
+          await postToDiscord(link.channel_id, `📋 **Заявка ${app.id}** — ${app.clan_name} (${app.status})`);
         }
       }
     }
     saveBridgeState();
   }
 
-  const messages = await fetchUnpostedSiteMessages();
+  const messages = await fetchUnpostedSiteMessages([...new Set(links.map((l) => l.clan_id))]);
+  console.log('Bridge: site->discord poll, pending', messages.length, messages.map((m) => `${m.id}:${m.body}`).join(' | ').slice(0, 300));
   for (const m of messages) {
-    // Канал для этого клана (или первый привязанный)
-    const link = links.find(l => l.clan_id === m.clan_id) || links[0];
+    const link = links.find(l => String(l.clan_id) === String(m.clan_id)) || links[0];
     const chanId = link && link.channel_id;
     if (!chanId) continue;
-    const msg = await postToDiscord(chanId, `[Сайт] ${m.body}`);
+    const authorName = m.author_name || 'Сайт';
+    const embed = {
+      description: String(m.body || '').slice(0, 2000),
+      color: 0x8b5cf6,
+      author: { name: authorName + ' · ClanPulse', icon_url: m.author_avatar || undefined },
+      timestamp: m.created_at,
+    };
+    const payload = { embeds: [embed], allowed_mentions: { parse: [] } };
+    if (m.reply_to && discordBySiteId[m.reply_to]) {
+      payload.message_reference = { message_id: discordBySiteId[m.reply_to], fail_if_not_exists: false };
+    }
+    const msg = await postToDiscord(chanId, payload);
     if (msg && msg.id) {
       await sbService(`clan_messages?id=eq.${m.id}`, 'PATCH', { source: 'site_posted', discord_msg_id: msg.id });
     }
   }
 
   // Дискорд → сайт (сообщения в привязанных каналах → clan_messages)
-  for (const link of links) {
-    const r2 = await fetch(`https://discord.com/api/v10/channels/${link.channel_id}/messages?limit=20`, {
-      headers: { Authorization: 'Bot ' + config.botToken },
-    });
-    const list = await r2.json().catch(() => []);
-    if (!Array.isArray(list)) continue;
-    for (const dm of list) {
-      if (!dm.author || dm.author.bot) continue;
-      const body = String(dm.content || '').trim();
-      if (!body || body.startsWith('!')) continue;
-      if (bridgeState.seenMsgIds[dm.id]) continue;       // дедупликация
-      bridgeState.seenMsgIds[dm.id] = true;
-      // Не вставляем обратно собственные посты бота [Сайт]
-      if (body.startsWith('[Сайт]') || body.startsWith('📋') || body.startsWith('⚡') || body.startsWith('📊')) continue;
-      await sbService('clan_messages', 'POST', {
-        clan_id: link.clan_id || null, user_id: null, body, source: 'discord',
-        channel_id: link.channel_id, discord_msg_id: dm.id, created_at: dm.timestamp,
+  if (chanIds.length) {
+    for (const link of links) {
+      const r2 = await fetch(`https://discord.com/api/v10/channels/${link.channel_id}/messages?limit=20`, {
+        headers: { Authorization: 'Bot ' + config.botToken },
       });
+      const listRaw = await r2.json().catch(() => []);
+      // Insert oldest first so a reply can find its parent message.
+      const list = Array.isArray(listRaw) ? listRaw.slice().reverse() : [];
+      for (const dm of list) {
+        if (!dm.author || dm.author.bot) continue;
+        const body = String(dm.content || '').trim();
+        if (!body) continue;
+        if (seenDiscordIds.has(dm.id)) continue;
+        if (!discordUserCache.has(dm.author.id)) {
+          let uid = null;
+          try {
+            const pl = await sbGet(`players?select=user_id&discord_id=eq.${dm.author.id}&limit=1`);
+            if (Array.isArray(pl) && pl.length && pl[0].user_id) uid = pl[0].user_id;
+          } catch (e) { console.log('Bridge: user lookup failed', dm.author.id, e.message); }
+          discordUserCache.set(dm.author.id, uid);
+        }
+        const userId = discordUserCache.get(dm.author.id);
+        console.log('Bridge: discord->site insert', { clan: link.clan_id, channel: link.channel_id, msgId: dm.id, body });
+        await sbService('clan_messages', 'POST', {
+          clan_id: link.clan_id || null, user_id: userId, body, source: 'discord', channel_id: link.channel_id, discord_msg_id: dm.id,
+          author_name: dm.author.global_name || dm.author.username || 'Discord', author_avatar: discordAvatar(dm.author),
+          reply_to: siteIdByDiscord[discordRefId(dm)] || null,
+        });
+        seenDiscordIds.add(dm.id);
+      }
     }
   }
-  saveBridgeState();
 }
 
-setInterval(bridgePoll, 30 * 1000);
+const discordAvatar = a => a && a.avatar
+  ? `https://cdn.discordapp.com/avatars/${a.id}/${a.avatar}.png`
+  : `https://cdn.discordapp.com/embed/avatars/${Number((a && a.discriminator) || 0) % 5}.png`;
+async function discordAlreadyPosted(msgId) {
+  try {
+    const rows = await sbGet(`clan_messages?select=id&discord_msg_id=eq.${msgId}&limit=1`);
+    return Array.isArray(rows) && rows.length > 0;
+  } catch (_) { return false; }
+}
+const discordRefId = msg => (msg && msg.reference && (msg.reference.messageId || msg.reference.message_id)) || null;
+async function discordReplyId(msg) {
+  const refId = discordRefId(msg);
+  if (!refId) return null;
+  try {
+    const rows = await sbGet(`clan_messages?select=id&discord_msg_id=eq.${refId}&limit=1`);
+    return Array.isArray(rows) && rows.length ? rows[0].id : null;
+  } catch (_) { return null; }
+}
+
+async function fetchDiscordMessage(channelId, msgId, attempts = 5) {
+  for (let i = 0; i < attempts; i++) {
+    let r;
+    try {
+      r = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages/${msgId}`, {
+        headers: { Authorization: 'Bot ' + config.botToken },
+      });
+    } catch (e) { return null; }
+    if (r.ok) return await r.json().catch(() => null);
+    if (r.status === 429) {
+      let wait = 1200;
+      try { const j = await r.json(); if (j.retry_after) wait = Math.ceil(j.retry_after * 1000) + 300; } catch (_) {}
+      await new Promise(res => setTimeout(res, Math.min(wait, 15000)));
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+// Fill author info for older Discord-bridged messages that were inserted
+// before author_name/author_avatar existed. Safe to re-run: only null rows.
+async function backfillDiscordAuthors() {
+  try {
+    const rows = await sbGet('clan_messages?select=id,channel_id,discord_msg_id&source=eq.discord&author_name=is.null&limit=200');
+    if (!Array.isArray(rows) || !rows.length) return;
+    for (const row of rows) {
+      if (!row.channel_id || !row.discord_msg_id) continue;
+      try {
+        const dm = await fetchDiscordMessage(row.channel_id, row.discord_msg_id);
+        if (!dm || !dm.author) continue;
+        const patch = {
+          author_name: dm.author.global_name || dm.author.username || 'Discord',
+          author_avatar: discordAvatar(dm.author),
+        };
+        const parentRef = discordRefId(dm);
+        if (parentRef) {
+          try {
+            const par = await sbGet(`clan_messages?select=id&discord_msg_id=eq.${parentRef}&limit=1`);
+            if (Array.isArray(par) && par.length) patch.reply_to = par[0].id;
+          } catch (_) {}
+        }
+        await sbService(`clan_messages?id=eq.${row.id}`, 'PATCH', patch);
+        console.log('Backfilled Discord author', row.id, patch.author_name);
+      } catch (e) { console.log('Backfill author failed', row.id, e.message); }
+      await new Promise(res => setTimeout(res, 300));
+    }
+  } catch (e) { console.log('Backfill authors failed', e.message); }
+}
+
+setInterval(bridgePoll, 8 * 1000);
 
 // Завершение сбора матча — создаём запись на сайте через service_role
 // Скачиваем скриншот Discord → base64
@@ -518,23 +1555,33 @@ async function parseMatchFromScreenshot(clanId, base64, attempts = 3) {
 // Заполняем match_stats из распознанного (parsed.players)
 async function saveMatchStats(matchId, clanId, parsed) {
   if (!parsed || !Array.isArray(parsed.players)) return null;
-  return sbService('match_stats', 'POST', parsed.players.map(p => ({
-    match_id: matchId, clan_id: clanId, nick_raw: p.nick,
-    kills: p.kills || 0, deaths: p.deaths || 0, assists: p.assists || 0, score: p.score || 0, confirmed: true,
-  })));
+  const roster = await sbService(`players?select=id,nick&clan_id=eq.${clanId}&limit=500`);
+  const byNick = new Map((Array.isArray(roster) ? roster : []).map(p => [normNick(p.nick), p.id]));
+  return sbService('match_stats', 'POST', parsed.players.map(p => {
+    const row = {
+      match_id: matchId, clan_id: clanId, nick_raw: p.nick,
+      kills: p.kills || 0, deaths: p.deaths || 0, assists: p.assists || 0, score: p.score || 0, confirmed: true,
+    };
+    const pid = byNick.get(normNick(p.nick));
+    if (pid) row.player_id = pid;
+    return row;
+  }));
 }
 
 async function finishMatchCollect(message) {
   const st = matchCollect.get(message.author.id) || {};
   matchCollect.delete(message.author.id);
   if (!st.stage && st.result) return message.reply('Нужна хотя бы стадия (1/2/3).');
-  const { data: clan } = await sbService('clan_directory?select=id&order=members.notnull.desc&limit=1');
-  if (!clan || !clan.id) return message.reply('Клан не найден — создайте клан на сайте.');
+  const links = await fetchChannelLinks();
+  const link = links.find(l => String(l.channel_id) === String(message.channel.id) && l.kind === 'chat');
+  const clanId = await fetchClanIdForDiscordUser(message.author.id) || (link && link.clan_id) || null;
+  if (!clanId) return message.reply('Клан не найден — привяжи Discord-аккаунт на сайте или используй канал, привязанный к клану (/link).');
+  const clan = { id: clanId };
   let parsed = null;
   const row = {
     clan_id: clan.id,
     played_at: new Date().toISOString(),
-    result: st.result || 'Победа',
+    result: st.result || null,
     team_score: 0,
     extra: { source: 'discord', stage: st.stage, screenshot: st.screenshot },
     created_at: new Date().toISOString(),
@@ -551,16 +1598,27 @@ async function finishMatchCollect(message) {
       if (!row.result && parsed.result) row.result = parsed.result;
       row.team_score = parsed.team_score || row.team_score;
       row.extra.place = parsed.place;
+      const placeNum = Number(parsed.place);
+      if (Number.isFinite(placeNum) && placeNum > 0) row.place = placeNum;
       row.mode = parsed.mode;
     } catch (e) {
       await message.reply('⚠️ Ошибка распознавания: ' + e.message);
       return;
     }
   }
-  const r = await sbService('matches', 'POST', row);
-  if (r && r.error) return message.reply('❌ ' + r.error.message);
-  const mid = (r && r.id) || null;
+  const r = await sbService('matches?select=id', 'POST', row, 'return=representation');
+  if (!r) return message.reply('❌ Не удалось создать матч — проверь данные. Если ошибка повторяется, загляни в логи бота.');
+  if (r && r.error) return message.reply('❌ ' + (r.error.message || r.error));
+  const mid = (Array.isArray(r) ? (r[0] && r[0].id) : (r && r.id)) || null;
   if (parsed && mid) await saveMatchStats(mid, clan.id, parsed);
+  if (mid) {
+    const uid = await userIdByDiscord(message.author.id);
+    await awardBot(clan.id, uid, 'match', 'match:' + mid, 5);
+    const placedFirst = Number(row.place != null ? row.place : (row.extra && row.extra.place)) === 1;
+    if (String(row.result || '').toLowerCase().includes('побед') || placedFirst) {
+      await awardBot(clan.id, uid, 'win', 'win:' + mid, 10);
+    }
+  }
   await message.reply(`✅ Матч создан${mid ? ': ' + mid : ''}${parsed && parsed.players && parsed.players.length ? ` + статистика: ${parsed.players.length} игроков` : ''}. Посмотрите на сайте — во вкладке «Аналитика»/«История».`);
   saveBridgeState();
 }
@@ -599,20 +1657,24 @@ client.on('messageCreate', async (message) => {
     }
   }
 
-  // ── Дискорд → сайт (мгновенно, без ожидания polling) ──
+  // ── Дискорд → сайт (ручное отображение) ──
   try {
-    const links = await fetchChannelLinks();
     const chanId = message.channelId || message.channel.id;
-    const link = links.find((l) => l.channel_id === chanId);
-    if (link && message.content && !message.content.startsWith('!') && !bridgeState.seenMsgIds[message.id]) {
-      bridgeState.seenMsgIds[message.id] = true;
+    const links = await fetchChannelLinks();
+    const link = links.find((l) => String(l.channel_id) === String(chanId));
+    if (link && message.content && !message.content.startsWith('!') && !(await discordAlreadyPosted(message.id))) {
+      let userId = null;
+      try {
+        const pl = await sbGet(`players?select=user_id&discord_id=eq.${message.author.id}&limit=1`);
+        if (Array.isArray(pl) && pl.length && pl[0].user_id) userId = pl[0].user_id;
+      } catch (e) { console.log('Bridge: user lookup failed', message.author.id, e.message); }
       await sbService('clan_messages', 'POST', {
-        clan_id: link.clan_id || null, user_id: null, body: message.content,
-        source: 'discord', channel_id: chanId, discord_msg_id: message.id,
+        clan_id: link.clan_id || null, user_id: userId, body: message.content, source: 'discord', channel_id: chanId, discord_msg_id: message.id,
+        author_name: message.author.global_name || message.author.username || 'Discord', author_avatar: discordAvatar(message.author),
+        reply_to: await discordReplyId(message),
       });
-      saveBridgeState();
     }
-  } catch (e) { console.error('bridge insert error:', e.message); }
+  } catch (e) { /* ignore, do not break commands */ }
   const text = message.content.trim();
   if (!text.startsWith('!')) return;
   const parts = text.slice(1).trim().split(/\s+/);
@@ -625,42 +1687,82 @@ client.on('messageCreate', async (message) => {
   }
 });
 
-// ── Обработка слэш-команд ────────────────────────────────────────────────
-client.on('interactionCreate', async interaction => {
-  if (!interaction.isChatInputCommand()) return;
-  await interaction.deferReply({ ephemeral: false });
-  const name = interaction.commandName;
-  const args = [];
-  if (name === 'поиск' || name === 'профиль') args.push(interaction.options.getString('название') || '');
-  if (name === 'контакт') args.push(interaction.options.getString('ник') || '');
-  if (name === 'чат') args.push(interaction.options.getString('id') || '');
-  if (name === 'принять' || name === 'отклонить' || name === 'править') {
-    args.push(interaction.options.getString('id') || '');
-    if (name === 'править') args.push(interaction.options.getString('результат') || '');
-  }
-  // Переиспользуем handleCommand через минимальную обёртку «сообщения»
-  const fake = {
-    channel: {
-      send: async payload => {
-        if (payload && payload.embeds) return interaction.editReply({ embeds: payload.embeds });
-        return interaction.editReply({ content: String(payload || '') });
-      },
-    },
-    author: { id: interaction.user.id },
-    reply: async text => interaction.editReply({ content: String(text) }),
-  };
+// ── Мост реакций: Discord ↔ сайт ─────────────────────────────────────────
+async function discordSiteUser(discordId) {
   try {
-    const cmd = name === 'кланы' ? 'кланы' : name === 'зона' ? 'зона' : name === 'стат' ? 'стат'
-      : name === 'тактики' ? 'тактики' : name === 'рейтинг' ? 'рейтинг' : name === 'поиск' ? 'поиск'
-      : name === 'события' ? 'события' : name === 'таблицы' ? 'таблицы' : name === 'заявки' ? 'заявки'
-      : name === 'неподтверждено' ? 'неподтверждено' : name === 'статистика' ? 'статистика'
-      : name === 'контакт' ? 'контакт' : name === 'профиль' ? 'профиль'
-      : name === 'принять' ? 'принять' : name === 'отклонить' ? 'отклонить' : name === 'править' ? 'править'
-      : name === 'чат' ? 'чат' : name === 'матч' ? 'матч' : 'help';
-    await handleCommand(cmd, fake, args);
-  } catch (e) {
-    await interaction.editReply({ content: '❌ Ошибка: ' + e.message });
+    const rows = await sbService(`players?select=user_id&discord_id=eq.${discordId}&limit=1`);
+    return Array.isArray(rows) && rows.length ? rows[0].user_id : null;
+  } catch (_) { return null; }
+}
+async function siteDiscordUser(userId) {
+  try {
+    const pl = await sbService(`players?select=discord_id&user_id=eq.${userId}&limit=1`);
+    if (Array.isArray(pl) && pl.length && pl[0].discord_id) return String(pl[0].discord_id);
+    const pr = await sbService(`profiles?select=avatar_url&user_id=eq.${userId}&limit=1`);
+    const av = Array.isArray(pr) && pr.length ? String((pr[0] || {}).avatar_url || '') : '';
+    const m = av.match(/\/avatars\/(\d{15,20})\//);
+    return m ? m[1] : null;
+  } catch (_) { return null; }
+}
+async function setDiscordReaction(channelId, msgId, emoji, add) {
+  const url = `https://discord.com/api/v10/channels/${channelId}/messages/${msgId}/reactions/${encodeURIComponent(emoji)}/@me`;
+  const r = await fetch(url, { method: add ? 'PUT' : 'DELETE', headers: { Authorization: 'Bot ' + config.botToken } });
+  return r.ok || r.status === 404;
+}
+async function syncSiteReactions() {
+  const rows = await sbService('message_reactions?select=kind,message_id,user_id,emoji&kind=eq.clan&limit=1000');
+  if (!Array.isArray(rows)) return;
+  const msgs = await sbService('clan_messages?select=id,channel_id,discord_msg_id&discord_msg_id=not.is.null&limit=500');
+  const byMsg = Object.fromEntries((Array.isArray(msgs) ? msgs : []).map(m => [m.id, m]));
+  const desired = {};
+  for (const r of rows) {
+    const m = byMsg[r.message_id];
+    if (!m || !m.discord_msg_id || !m.channel_id) continue;
+    const did = await siteDiscordUser(r.user_id);
+    if (!did) continue;
+    const key = m.id + '|' + r.user_id + '|' + r.emoji;
+    desired[key] = true;
+    if (!bridgeState.reactions[key] && await setDiscordReaction(m.channel_id, m.discord_msg_id, r.emoji, true)) {
+      bridgeState.reactions[key] = true;
+    }
   }
+  for (const key of Object.keys(bridgeState.reactions || {})) {
+    if (desired[key]) continue;
+    const parts = key.split('|'), m = byMsg[parts[0]];
+    if (m && m.discord_msg_id && m.channel_id) await setDiscordReaction(m.channel_id, m.discord_msg_id, parts[2], false);
+    delete bridgeState.reactions[key];
+  }
+  saveBridgeState();
+}
+client.on('messageReactionAdd', async (reaction, user) => {
+  try {
+    if (user.bot) return;
+    const emoji = reaction.emoji && reaction.emoji.name;
+    if (!emoji || [...emoji].length > 16) return;
+    const row = await sbService(`clan_messages?select=id&discord_msg_id=eq.${reaction.message.id}&limit=1`);
+    if (!Array.isArray(row) || !row.length) return;
+    const uid = await discordSiteUser(user.id);
+    if (!uid) return;
+    await sbService('message_reactions', 'POST', { kind: 'clan', message_id: row[0].id, user_id: uid, emoji });
+    bridgeState.reactions[row[0].id + '|' + uid + '|' + emoji] = true;
+  } catch (_) {}
+});
+client.on('messageReactionRemove', async (reaction, user) => {
+  try {
+    if (user.bot) return;
+    const emoji = reaction.emoji && reaction.emoji.name;
+    if (!emoji || [...emoji].length > 16) return;
+    const row = await sbService(`clan_messages?select=id&discord_msg_id=eq.${reaction.message.id}&limit=1`);
+    if (!Array.isArray(row) || !row.length) return;
+    const uid = await discordSiteUser(user.id);
+    if (!uid) return;
+    await sbService(`message_reactions?kind=eq.clan&message_id=eq.${row[0].id}&user_id=eq.${uid}&emoji=eq.${encodeURIComponent(emoji)}`, 'DELETE');
+    delete bridgeState.reactions[row[0].id + '|' + uid + '|' + emoji];
+  } catch (_) {}
 });
 
-client.login(config.botToken);
+if (!config.botToken) {
+  console.error('BOT_TOKEN is not set — Discord login skipped; health server is still up.');
+} else {
+  client.login(config.botToken).catch(e => console.error('Discord login failed:', e.message));
+}

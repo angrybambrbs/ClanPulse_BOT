@@ -222,6 +222,28 @@ async function canManageClanByDiscord(discordId, clanId) {
   const r = await sbService(`clan_members?select=role&clan_id=eq.${clanId}&user_id=eq.${uid}&limit=1`);
   return !!(r && r.length && ['owner', 'officer'].includes(r[0].role));
 }
+// Настройка каналов — это действие уровня Discord-сервера, поэтому владелец
+// сервера и участники с «Управлять сервером»/«Администратор» тоже допускаются.
+function isDiscordGuildManager(message) {
+  try {
+    const perms = message && (message.memberPermissions || (message.member && message.member.permissions));
+    if (!perms) return false;
+    if (typeof perms.has === 'function') return perms.has('ManageGuild') || perms.has('Administrator');
+    const bits = BigInt(perms.bitfield || 0);
+    return (bits & 0x20n) === 0x20n || (bits & 0x8n) === 0x8n;
+  } catch (e) { return false; }
+}
+async function canConfigureChannels(message, discordId, args) {
+  if (await isPlatformAdminByDiscord(discordId)) return true;
+  if (isDiscordGuildManager(message)) return true;
+  // Лидер/офицер клана, который указывает канал в /link.
+  const clanName = String((args && args[0]) || '').trim();
+  if (clanName) {
+    const found = await fetchClansByName(clanName);
+    if (found.length && await canManageClanByDiscord(discordId, found[0].id)) return true;
+  }
+  return false;
+}
 async function fetchEvents() {
   const r = await sbService('clan_events?select=id,clan_id,title,starts_at,kind,location&order=starts_at.asc&limit=20');
   return r || [];
@@ -812,12 +834,12 @@ async function handleCommand(cmd, message, args = []) {
     if (!(await canManageClanByDiscord(did, mr && mr[0] && mr[0].clan_id))) return deny();
   }
 
-  // Привязка/отвязка каналов — только ответственные за клан.
-  if ((cmd === 'link' || cmd === 'чат') && !(await isPlatformAdminByDiscord(did))) {
-    const found = await fetchClansByName(String(args[0] || '').trim());
-    if (!(await canManageClanByDiscord(did, found[0] && found[0].id))) return deny();
+  // Привязка/отвязка каналов: админ платформы, владелец/админ Discord-сервера
+  // или лидер/офицер клана.
+  if ((cmd === 'link' || cmd === 'чат') && !(await canConfigureChannels(message, did, args))) {
+    return channel.send('⛔ Недостаточно прав. Нужен аккаунт администратора платформы, владелец/админ Discord-сервера или лидер/офицер клана. Если это ошибка — привяжи Discord в профиле на сайте.');
   }
-  if (cmd === 'unlink' && !(await isPlatformAdminByDiscord(did))) {
+  if (cmd === 'unlink' && !(await canConfigureChannels(message, did, []))) {
     let kind = 'chat';
     let chId;
     if (['chat', 'events', 'digest'].includes(args[0])) {
@@ -1320,7 +1342,10 @@ client.on('interactionCreate', async interaction => {
   }
   const fake = {
     channel: { send: async payload => interaction.deferred ? interaction.editReply(payload) : interaction.reply(payload) },
-    author: { id: interaction.user.id },
+    author: { id: interaction.user.id, username: interaction.user.username },
+    member: interaction.member,
+    memberPermissions: interaction.memberPermissions,
+    guildId: interaction.guildId,
     channelId: interaction.channelId,
   };
   try { await handleCommand(cmd, fake, args); }

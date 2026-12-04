@@ -1392,9 +1392,7 @@ client.on('clientReady', async () => {
   // Посты событий/турниров в привязанные каналы раз в 6 часов
   setInterval(postEventsDigest, 6 * 3600 * 1000);
   postEventsDigest();
-  // Ежедневная сводка боёв в привязанные каналы событий.
-  setInterval(postDailyDigest, 24 * 3600 * 1000);
-  setTimeout(postDailyDigest, 60 * 1000);
+  // Ежедневная сводка боёв отключена по просьбе администратора.
   // Недельный дайджест: проверяем каждые 30 минут; отправка — понедельник после 10:00 МСК.
   setInterval(() => postWeeklyDigest().catch(e => console.error('Weekly digest failed', e)), 30 * 60 * 1000);
   setTimeout(() => postWeeklyDigest().catch(() => {}), 2 * 60 * 1000);

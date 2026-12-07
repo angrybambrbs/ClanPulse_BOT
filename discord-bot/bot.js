@@ -279,6 +279,7 @@ async function statDigest() {
   if (!target) return;
   const msg = `📊 **Статистика на этой неделе**\n- Матчей собрано: ${statState.matches}\n- Не распознано скриншотов: ${statState.parseFail}`;
   await postToDiscord(target.channel_id, msg);
+  await sendPersonalDigests(msg);
   statState.matches = 0; statState.parseFail = 0;
 }
 // ── Block B: разбор нераспознанных скриншотов ──
@@ -469,6 +470,24 @@ async function upsertUserBotSettings(userId, patch) {
   const r = await sbService('user_bot_settings', 'POST', row, 'resolution=merge-duplicates,return=representation');
   if (r && r.error) throw new Error(r.error.message);
   return r;
+}
+function inQuietHours(q) {
+  if (!/^\d{1,2}-\d{1,2}$/.test(String(q || '').trim())) return false;
+  const [a, b] = String(q).split('-').map(Number);
+  const h = new Date().getHours();
+  return a <= b ? h >= a && h < b : h >= a || h < b;
+}
+async function sendPersonalDigests(text) {
+  const rows = await sbService('profiles?select=user_id,notif_prefs&limit=1000');
+  if (!Array.isArray(rows)) return;
+  for (const r of rows) {
+    const p = (r && r.notif_prefs) || {};
+    if (!p.dm_digest || inQuietHours(p.quiet_hours)) continue;
+    const pl = await sbService(`players?select=discord_id&user_id=eq.${r.user_id}&limit=1`);
+    const did = Array.isArray(pl) && pl[0] && pl[0].discord_id;
+    if (!did) continue;
+    try { const u = await client.users.fetch(did); await u.send(text); } catch (e) { /* DM закрыт — просто пропускаем */ }
+  }
 }
 
 const embed = (e) => new EmbedBuilder(e).setColor('#5865f2').setTimestamp();

@@ -292,8 +292,9 @@ async function repostUnrecognizedDigest() {
   const lines = rows.slice(0, 8).map(m => `- ${new Date(m.played_at).toLocaleDateString('ru')} — матч \`${m.id}\``).join('\n');
   await postToDiscord(target.channel_id, `🔍 **Матчи без статистики**\n${lines}`);
 }
-const mskParts = iso => {
-  const f = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+const TZ_NAMES = { msk: 'Europe/Moscow', cet: 'Europe/Berlin', est: 'America/New_York', gmt8: 'Asia/Singapore', kst: 'Asia/Seoul' };
+const mskParts = (iso, tz = 'msk') => {
+  const f = new Intl.DateTimeFormat('ru-RU', { timeZone: TZ_NAMES[tz] || TZ_NAMES.msk, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
   const parts = Object.fromEntries(f.formatToParts(new Date(iso)).map(x => [x.type, x.value]));
   return { date: `${parts.day}.${parts.month}`, time: `${parts.hour}:${parts.minute}` };
 };
@@ -305,6 +306,8 @@ async function postEventsDigest() {
   const links = events.length ? events : all.filter(l => l.kind === 'chat');
   if (!links.length) return;
   for (const link of links) {
+    const cs = await getClanBotSettings(link.clan_id);
+    if (cs.reminders === 'off') continue;
     const games = await fetchActiveGamesService(link.clan_id);
     if (!games.length) continue;
     const title = '⚡ ClanPulse — события' + (link.clanName ? ` · ${link.clanName}` : '');
@@ -320,12 +323,15 @@ async function postEventsDigest() {
       || (m.embeds || []).some(e => String(e.title || '').includes(title));
     if (Array.isArray(recent) && recent.some(alreadyPosted)) continue;
     const now = Date.now();
-    const upcoming = games.filter(t => new Date(t.starts_at).getTime() >= now - 3600000)
-      .slice().sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at));
+    const windowMs = cs.reminders === '30m' ? 30 * 60000 : cs.reminders === '1d' ? 24 * 3600000 : Infinity;
+    const upcoming = games.filter(t => {
+      const dt = new Date(t.starts_at).getTime();
+      return dt >= now - 3600000 && dt - now <= windowMs;
+    }).slice().sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at));
     // Only one game per day: a tournament wins over a brawl.
     const perDay = new Map();
     for (const t of upcoming) {
-      const p = mskParts(t.starts_at);
+      const p = mskParts(t.starts_at, cs.timezone);
       const isTour = t.kind === 'tournament' || /турнир|турик/i.test(String(t.title || ''));
       const cur = perDay.get(p.date);
       if (!cur || (isTour && !cur.isTour)) perDay.set(p.date, { t, p, isTour });
@@ -333,12 +339,18 @@ async function postEventsDigest() {
     const fields = [...perDay.entries()].slice(0, 10).map(([date, x]) => ({
       name: `${x.isTour ? '🏆' : '⚔️'} ${String(x.t.title || 'Событие')} · ${date}`,
       value: x.isTour
-        ? `Сбор **${mskParts(shiftIso(x.t.starts_at, -30)).time}** → начало **${x.p.time}** МСК`
-        : `Начало **${x.p.time}** МСК`,
+        ? `Сбор **${mskParts(shiftIso(x.t.starts_at, -30), cs.timezone).time}** → начало **${x.p.time}** ${cs.timezone.toUpperCase()}`
+        : `Начало **${x.p.time}** ${cs.timezone.toUpperCase()}`,
     }));
     if (!fields.length) continue;
-    const e = embed({ title, description: 'Ближайшие игры клана · время МСК', fields });
-    await postToDiscord(link.channel_id, { content: '@everyone', embeds: [e.toJSON()], allowed_mentions: { parse: ['everyone'] } }).catch(() => null);
+    const e = embed({ title, description: `Ближайшие игры клана · время ${cs.timezone.toUpperCase()}`, fields });
+    const mention = cs.mentions === 'none' ? ''
+      : cs.mentions === 'role' && cs.mention_role_id ? `<@&${cs.mention_role_id}>` : '@everyone';
+    await postToDiscord(link.channel_id, {
+      content: mention,
+      embeds: [e.toJSON()],
+      allowed_mentions: mention ? { parse: ['everyone'], roles: cs.mentions === 'role' && cs.mention_role_id ? [cs.mention_role_id] : [] } : { parse: [] },
+    }).catch(() => null);
     if (upcoming.length) await postEventSignupCard(link.channel_id, upcoming[0].id).catch(() => null);
   }
 }
@@ -427,6 +439,36 @@ async function fetchGalleryForMap(map) {
   const key = Object.keys(MAP_NAMES).find(k => k === map || MAP_NAMES[k].toLowerCase() === String(map).toLowerCase()) || map;
   const r = await sbGet(`tactics_gallery?select=title,map_key,author_id&map_key=eq.${encodeURIComponent(key)}&order=created_at.desc&limit=10`);
   return Array.isArray(r) ? r : [];
+}
+
+// ── Настройки бота ──────────────────────────────────────────────────────────
+const DEFAULT_CLAN_BOT_SETTINGS = { mentions: 'everyone', mention_role_id: null, reminders: 'both', timezone: 'msk', match_mode: null, match_stage: null };
+const DEFAULT_USER_BOT_SETTINGS = { dm_digest: false, quiet_hours: null, lang: 'ru' };
+async function getClanBotSettings(clanId) {
+  if (!clanId) return { ...DEFAULT_CLAN_BOT_SETTINGS };
+  const r = await sbService(`clan_bot_settings?clan_id=eq.${clanId}&limit=1`);
+  return { ...DEFAULT_CLAN_BOT_SETTINGS, ...((Array.isArray(r) && r[0]) || {}) };
+}
+async function getUserBotSettings(userId) {
+  if (!userId) return { ...DEFAULT_USER_BOT_SETTINGS };
+  const r = await sbService(`user_bot_settings?user_id=eq.${userId}&limit=1`);
+  return { ...DEFAULT_USER_BOT_SETTINGS, ...((Array.isArray(r) && r[0]) || {}) };
+}
+async function upsertClanBotSettings(clanId, patch) {
+  const cur = await getClanBotSettings(clanId);
+  const row = { ...cur, ...patch, clan_id: clanId, updated_at: new Date().toISOString() };
+  if (!row.mention_role_id) row.mention_role_id = null;
+  const r = await sbService('clan_bot_settings', 'POST', row, 'resolution=merge-duplicates,return=representation');
+  if (r && r.error) throw new Error(r.error.message);
+  return r;
+}
+async function upsertUserBotSettings(userId, patch) {
+  const cur = await getUserBotSettings(userId);
+  const row = { ...cur, ...patch, user_id: userId, updated_at: new Date().toISOString() };
+  if (!row.quiet_hours) row.quiet_hours = null;
+  const r = await sbService('user_bot_settings', 'POST', row, 'resolution=merge-duplicates,return=representation');
+  if (r && r.error) throw new Error(r.error.message);
+  return r;
 }
 
 const embed = (e) => new EmbedBuilder(e).setColor('#5865f2').setTimestamp();
@@ -1067,6 +1109,64 @@ async function handleCommand(cmd, message, args = []) {
     return channel.send(payload);
   }
 
+  if (cmd === 'настройки' || cmd === 'settings') {
+    const section = String(args[0] || 'view').toLowerCase();
+    const val = String(args[1] || '').trim();
+    const val2 = String(args[2] || '').trim();
+    const clanId = await clanIdForMessage(message);
+    const uid = await userIdByDiscord(message.author.id);
+    const cs = await getClanBotSettings(clanId);
+    const us = await getUserBotSettings(uid);
+    const overview = () => embed({
+      title: '⚙️ Настройки ClanPulse бота',
+      description: [
+        `**Клан:** ${clanId ? 'определён' : 'не определён — привяжи Discord или канал /link'}`,
+        `• Упоминания: \`${cs.mentions}\`${cs.mention_role_id ? ` <@&${cs.mention_role_id}>` : ''}`,
+        `• Напоминания: \`${cs.reminders}\``,
+        `• Таймзона: \`${cs.timezone.toUpperCase()}\``,
+        `• Матч по умолчанию: ${cs.match_mode || 'не задано'}${cs.match_stage ? ` · стадия ${cs.match_stage}` : ''}`,
+        '',
+        'Изменить: `/settings mentions everyone|role|none [role_id]` · `/settings reminders off|30m|1d|both` · `/settings timezone msk|cet|est|gmt8|kst` · `/settings match Турнир|Потасовка [1-3]`.',
+      ].join('\n'),
+    });
+    if (section === 'view' || !section) return channel.send({ embeds: [overview()] });
+
+    if (['mentions', 'reminders', 'timezone', 'match'].includes(section)) {
+      if (!clanId) return channel.send('Клан не определён: привяжи Discord на сайте или канал через `/link`.');
+      const allowed = await isPlatformAdminByDiscord(message.author.id)
+        || await canManageClanByDiscord(message.author.id, clanId)
+        || isDiscordGuildManager(message);
+      if (!allowed) return channel.send('Нужны права лидера/офицера клана или администратора Discord-сервера.');
+      if (!val) return channel.send(`Текущее значение: \`${cs[section] || 'не задано'}\`. Укажи новое значение в /settings.`);
+      if (section === 'mentions') {
+        if (!['everyone', 'role', 'none'].includes(val)) return channel.send('Значения: `everyone`, `role`, `none`.');
+        const roleId = /^\d{10,}$/.test(val2) ? val2 : null;
+        if (val === 'role' && !roleId) return channel.send('Для `role` укажи ID роли в значение2.');
+        await upsertClanBotSettings(clanId, { mentions: val, mention_role_id: val === 'role' ? roleId : null });
+        return channel.send(`✅ Упоминания: \`${val}\`${roleId ? ` <@&${roleId}>` : ''}.`);
+      }
+      if (section === 'reminders') {
+        if (!['off', '30m', '1d', 'both'].includes(val)) return channel.send('Значения: `off`, `30m`, `1d`, `both`.');
+        await upsertClanBotSettings(clanId, { reminders: val });
+        return channel.send(`✅ Напоминания: \`${val}\`.`);
+      }
+      if (section === 'timezone') {
+        if (!['msk', 'cet', 'est', 'gmt8', 'kst'].includes(val)) return channel.send('Значения: `msk`, `cet`, `est`, `gmt8`, `kst`.');
+        await upsertClanBotSettings(clanId, { timezone: val });
+        return channel.send(`✅ Таймзона: \`${val.toUpperCase()}\`.`);
+      }
+      if (section === 'match') {
+        const mode = ['Потасовка', 'Турнир'].includes(val) ? val : null;
+        const stage = [1, 2, 3].includes(Number(val2)) ? Number(val2) : [1, 2, 3].includes(Number(val)) ? Number(val) : null;
+        if (!mode && !stage) return channel.send('Пример: `/settings match Турнир 3`.');
+        await upsertClanBotSettings(clanId, { ...(mode ? { match_mode: mode } : {}), ...(stage ? { match_stage: stage } : {}) });
+        return channel.send(`✅ Матч по умолчанию: ${mode || cs.match_mode || 'без режима'} · стадия ${stage || cs.match_stage || 'не задана'}.`);
+      }
+    }
+
+    return channel.send('Неизвестный раздел. Напиши `/settings` для списка.');
+  }
+
   if (cmd === 'help' || cmd === 'помощь') {
     const lines = SLASH_COMMANDS.map(c => `• **/${c.name}** — ${CMD_HELP[c.name] || c.description}`).join('\n');
     return channel.send('🌏 **ClanPulse Бот** — все slash-команды:\n' + lines + '\n\n⛔ Админские команды доступны только администраторам платформы.');
@@ -1125,8 +1225,9 @@ async function handleCommand(cmd, message, args = []) {
   if (cmd === 'матч' || cmd === 'match') {
     const key = message.author.id;
     const shot = message.attachment && /^image\//i.test(message.attachment.contentType || '') ? message.attachment.url : null;
-    const stage = [1, 2, 3].includes(Number(message.stage)) ? Number(message.stage) : null;
-    const mode = ['Потасовка', 'Турнир'].includes(message.mode) ? message.mode : null;
+    const cs = await getClanBotSettings(await clanIdForMessage(message));
+    const stage = [1, 2, 3].includes(Number(message.stage)) ? Number(message.stage) : cs.match_stage || null;
+    const mode = ['Потасовка', 'Турнир'].includes(message.mode) ? message.mode : cs.match_mode || null;
     matchCollect.set(key, { screenshot: shot, stage, mode });
     const picked = [stage ? `**стадия ${stage}**` : '', mode ? `**${mode}**` : ''].filter(Boolean).join(' и ');
     await channel.send(picked
@@ -1241,6 +1342,17 @@ clientRef = client;
 // Slash-команды не требуют привилегированного Message Content Intent.
 const SLASH_COMMANDS = [
   { name: 'help', description: 'Справка по командам' },
+  { name: 'settings', description: 'Настройки бота', options: [
+    { name: 'раздел', description: 'Что посмотреть или изменить', type: 3, required: false, choices: [
+      { name: 'Обзор', value: 'view' },
+      { name: 'Упоминания', value: 'mentions' },
+      { name: 'Напоминания', value: 'reminders' },
+      { name: 'Таймзона', value: 'timezone' },
+      { name: 'Матчи', value: 'match' },
+    ] },
+    { name: 'значение', description: 'Новое значение', type: 3, required: false },
+    { name: 'значение2', description: 'Доп. значение (например, стадия)', type: 3, required: false },
+  ] },
   { name: 'debug', description: 'Диагностика доступа к Supabase' },
   { name: 'clans', description: 'Список кланов' },
   { name: 'zone', description: 'Активные задания / зона' },
@@ -1297,7 +1409,7 @@ const SLASH_COMMANDS = [
   ] },
 ];
 const CMD_HELP = {
-  help: 'справка по всем командам', debug: 'диагностика доступа (только админ)', clans: 'список кланов',
+  help: 'справка по всем командам', settings: 'настройки бота (/settings раздел значение)', debug: 'диагностика доступа (только админ)', clans: 'список кланов',
   zone: 'активные задания и зона', stats: 'общая статистика площадки', tactics: 'галерея тактик',
   link: 'привязать канал к клану: чат / события / дайджест (лидер/офицер)', unlink: 'отвязать канал (лидер/офицер)',
   match: 'сбор матча по скриншоту', apps: 'заявки в кланы', rating: 'топ игроков клана',
@@ -1309,7 +1421,7 @@ const CMD_HELP = {
   decide: 'принять/отклонить заявку (только админ)',
 };
 const SLASH_MAP = {
-  help: 'help', debug: 'debug', clans: 'кланы', zone: 'зона', stats: 'стат', tactics: 'тактики',
+  help: 'help', settings: 'настройки', debug: 'debug', clans: 'кланы', zone: 'зона', stats: 'стат', tactics: 'тактики',
   link: 'чат', unlink: 'отвязать', match: 'матч', apps: 'заявки', rating: 'рейтинг', search: 'поиск',
   contact: 'контакт', unconfirmed: 'неподтверждено', fix: 'править', week: 'статистика',
   events: 'события', matches: 'таблицы', profile: 'профиль',

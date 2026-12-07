@@ -22,6 +22,8 @@ node bot.js              # или npm start
 ⚠️ Discord-бот — это **долгоживущий WebSocket-процесс**, а не веб-сервер. Render может «усыплять» free-веб-сервисы без входящих HTTP-запросов. Чтобы бот не отключался:
 - включите **Auto-Deploy** и мониторинг;
 - при первом деплое можно открыть `https://<service>.onrender.com` — он вернёт 404, это нормально;
+- бот сам пингует `/health` каждые 4 минуты (`KEEP_ALIVE_MS`, `KEEP_ALIVE_URL`, `RENDER_EXTERNAL_URL`);
+- дополнительно включён GitHub Actions cron (`.github/workflows/keep-alive.yml`) — задайте секрет или variable `BOT_HEALTH_URL`, например `https://<service>.onrender.com/health`;
 - при Problems with sleeping — перейдите на платный план или VPS (Dockerfile готов).
 
 ## Переменные окружения

@@ -56,6 +56,18 @@ http.createServer(async (req, res) => {
   }
 }).listen(PORT, '0.0.0.0', () => console.log(`Health server listening on ${PORT} · commit ${COMMIT}`));
 
+// Render на free-плане усыпляет web-сервис после ~15 минут без входящих HTTP-запросов.
+// Пингуем собственный /health, чтобы процесс и Discord-WebSocket не прерывались.
+const KEEP_ALIVE_MS = Math.max(60_000, Number(process.env.KEEP_ALIVE_MS) || 4 * 60 * 1000);
+const KEEP_ALIVE_URL = process.env.KEEP_ALIVE_URL
+  || (process.env.RENDER_EXTERNAL_URL ? process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '') + '/health' : `http://127.0.0.1:${PORT}/health`);
+setInterval(async () => {
+  try {
+    const r = await fetch(KEEP_ALIVE_URL, { cache: 'no-store' });
+    if (!r.ok) console.error('[ClanPulse][keep-alive] HTTP', r.status);
+  } catch (e) { console.error('[ClanPulse][keep-alive]', e.message); }
+}, KEEP_ALIVE_MS);
+
 const config = {
   botToken: process.env.BOT_TOKEN,
   announcementsChannel: process.env.CHANNEL_ID, // куда писать рассылки

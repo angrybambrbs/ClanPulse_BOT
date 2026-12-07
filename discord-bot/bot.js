@@ -451,6 +451,7 @@ function weekStartMskIso() {
 function seasonStartMskIso() {
   return new Date(new Date(weekStartMskIso()).getTime() - 49 * 864e5).toISOString();
 }
+const EV_LABEL = { tournament: 'Турнир', brawl: 'Потасовка', base: 'Захват базы', chrono: 'Хроноразлом', airdrop: 'Аирдроп', other: 'Другое' };
 function mskStamp(iso) {
   return new Date(iso).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
@@ -766,13 +767,25 @@ async function postWeeklyDigest(force = false) {
     });
     const evRows = Array.isArray(events) ? events : [];
     if (evRows.length) {
+      // Одна игра в день: турнир важнее потасовки. Если офицер не указал название — показываем тип по kind.
+      const isGame = ev => ev.kind === 'tournament' || ev.kind === 'brawl' || /турнир|турик|потасов/i.test(String(ev.title || ''));
+      const isTour = ev => ev.kind === 'tournament' || /турнир|турик/i.test(String(ev.title || ''));
+      const gameDay = new Map();
+      for (const ev of evRows) {
+        if (!isGame(ev)) continue;
+        const key = mskParts(ev.starts_at).date;
+        const cur = gameDay.get(key);
+        if (!cur || (isTour(ev) && !isTour(cur))) gameDay.set(key, ev);
+      }
+      const shown = evRows.filter(ev => !isGame(ev) || gameDay.get(mskParts(ev.starts_at).date) === ev);
+      const evLabel = ev => String(ev.title || '').trim() || EV_LABEL[ev.kind] || (isTour(ev) ? 'Турнир' : 'Потасовка');
       fields.push({
         name: '📅 Ближайшие события',
-        value: evRows.map(ev => `• ${mskStamp(ev.starts_at)} МСК — ${ev.title || 'Событие'}`).join('\n'),
+        value: shown.map(ev => `• ${mskStamp(ev.starts_at)} МСК — ${evLabel(ev)}`).join('\n'),
         inline: false,
       });
       const under = [];
-      for (const ev of evRows) {
+      for (const ev of shown) {
         const [sl, sg] = await Promise.all([
           sbService(`event_slots?select=role,capacity&event_id=eq.${ev.id}`),
           sbService(`event_signups?select=role,status&event_id=eq.${ev.id}`),
@@ -781,9 +794,12 @@ async function postWeeklyDigest(force = false) {
         const signs = Array.isArray(sg) ? sg : [];
         const cap = slots.reduce((s, x) => s + Number(x.capacity || 0), 0);
         const going = signs.filter(x => x.status === 'going').length;
-        if (cap > 0 && (cap - going) > cap * 0.3) under.push(`${ev.title || 'Событие'} — ${going}/${cap}`);
+        if (cap > 0) {
+          if (going === 0) under.push(`${evLabel(ev)} — записей нет (0/${cap})`);
+          else if ((cap - going) > cap * 0.3) under.push(`${evLabel(ev)} — ${going}/${cap}`);
+        }
       }
-      if (under.length) fields.push({ name: '🫥 Не хватает людей', value: under.join('\n'), inline: false });
+      if (under.length) fields.push({ name: '🫥 Записи на события', value: under.join('\n'), inline: false });
     }
     const attendance = await fetchAttendance(link.clan_id, weekAgo);
     if (Array.isArray(attendance) && attendance.length) {

@@ -1124,8 +1124,9 @@ async function handleCommand(cmd, message, args = []) {
 
   if (cmd === 'матч' || cmd === 'match') {
     const key = message.author.id;
-    matchCollect.set(key, {});
-    await channel.send(`ℹ️ Прикрепи скриншот матча — он обязателен, потом напиши **стадия: 1/2/3**.`);
+    const shot = message.attachment && /^image\//i.test(message.attachment.contentType || '') ? message.attachment.url : null;
+    matchCollect.set(key, { screenshot: shot });
+    await channel.send(shot ? '📸 Скриншот получен. Напиши **стадия: 1/2/3**.' : 'ℹ️ Прикрепи скриншот матча — он обязателен, потом напиши **стадия: 1/2/3**.');
     return;
   }
 
@@ -1257,7 +1258,7 @@ const SLASH_COMMANDS = [
     ] },
     { name: 'channel_id', description: 'ID канала (по умолчанию — текущий)', type: 3, required: false },
   ] },
-  { name: 'match', description: 'Начать сбор матча по скриншоту' },
+  { name: 'match', description: 'Начать сбор матча по скриншоту', options: [{ name: 'скриншот', description: 'Скриншот матча (можно прикрепить прямо здесь)', type: 11, required: false }] },
   { name: 'apps', description: 'Заявки в кланы' },
   { name: 'rating', description: 'Топ игроков клана' },
   { name: 'search', description: 'Поиск клана', options: [{ name: 'query', description: 'Название клана', type: 3, required: true }] },
@@ -1365,12 +1366,14 @@ client.on('interactionCreate', async interaction => {
   const cmd = name === 'decide' ? (interaction.options.getBoolean('accept') ? 'принять' : 'отклонить') : (SLASH_MAP[name] || name);
   const args = [];
   for (const o of interaction.options.data) {
-    if (o.name === 'accept') continue;
+    if (o.name === 'accept' || o.type === 11) continue;
     args.push(String(o.value));
   }
+  const shot = name === 'match' ? interaction.options.getAttachment('скриншот') : null;
   const fake = {
     channel: { send: async payload => interaction.deferred ? interaction.editReply(payload) : interaction.reply(payload) },
     author: { id: interaction.user.id, username: interaction.user.username },
+    attachment: shot,
     member: interaction.member,
     memberPermissions: interaction.memberPermissions,
     guildId: interaction.guildId,

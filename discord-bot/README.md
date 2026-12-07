@@ -23,7 +23,7 @@ node bot.js              # или npm start
 - включите **Auto-Deploy** и мониторинг;
 - при первом деплое можно открыть `https://<service>.onrender.com` — он вернёт 404, это нормально;
 - бот сам пингует `/health` каждые 4 минуты (`KEEP_ALIVE_MS`, `KEEP_ALIVE_URL`, `RENDER_EXTERNAL_URL`);
-- дополнительно включён GitHub Actions cron (`.github/workflows/keep-alive.yml`) — задайте секрет или variable `BOT_HEALTH_URL`, например `https://<service>.onrender.com/health`;
+- дополнительно включён GitHub Actions cron (`.github/workflows/bot-keep-alive.yml` в репозитории сайта) — пингует `https://clanpulse-bot.onrender.com/health` каждые 5 минут;
 - при Problems with sleeping — перейдите на платный план или VPS (Dockerfile готов).
 
 ## Переменные окружения

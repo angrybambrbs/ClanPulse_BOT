@@ -1125,8 +1125,13 @@ async function handleCommand(cmd, message, args = []) {
   if (cmd === 'матч' || cmd === 'match') {
     const key = message.author.id;
     const shot = message.attachment && /^image\//i.test(message.attachment.contentType || '') ? message.attachment.url : null;
-    matchCollect.set(key, { screenshot: shot });
-    await channel.send(shot ? '📸 Скриншот получен. Напиши **стадия: 1/2/3**.' : 'ℹ️ Прикрепи скриншот матча — он обязателен, потом напиши **стадия: 1/2/3**.');
+    const stage = [1, 2, 3].includes(Number(message.stage)) ? Number(message.stage) : null;
+    const mode = ['Потасовка', 'Турнир'].includes(message.mode) ? message.mode : null;
+    matchCollect.set(key, { screenshot: shot, stage, mode });
+    const picked = [stage ? `**стадия ${stage}**` : '', mode ? `**${mode}**` : ''].filter(Boolean).join(' и ');
+    await channel.send(picked
+      ? `📸 ${shot ? 'Скриншот получен. ' : ''}${picked} выбраны. Пиши: **победа / проигрыш / ничья**.`
+      : 'ℹ️ Прикрепи скриншот матча и укажи этап/режим в команде, потом напиши **победа / проигрыш / ничья**.');
     return;
   }
 
@@ -1258,7 +1263,14 @@ const SLASH_COMMANDS = [
     ] },
     { name: 'channel_id', description: 'ID канала (по умолчанию — текущий)', type: 3, required: false },
   ] },
-  { name: 'match', description: 'Начать сбор матча по скриншоту', options: [{ name: 'скриншот', description: 'Скриншот матча (можно прикрепить прямо здесь)', type: 11, required: false }] },
+  { name: 'match', description: 'Начать сбор матча по скриншоту', options: [
+    { name: 'скриншот', description: 'Скриншот матча (можно прикрепить прямо здесь)', type: 11, required: false },
+    { name: 'этап', description: 'Стадия матча: 1, 2 или 3', type: 4, required: false, min_value: 1, max_value: 3 },
+    { name: 'режим', description: 'Потасовка или Турнир', type: 3, required: false, choices: [
+      { name: 'Потасовка', value: 'Потасовка' },
+      { name: 'Турнир', value: 'Турнир' },
+    ] },
+  ] },
   { name: 'apps', description: 'Заявки в кланы' },
   { name: 'rating', description: 'Топ игроков клана' },
   { name: 'search', description: 'Поиск клана', options: [{ name: 'query', description: 'Название клана', type: 3, required: true }] },
@@ -1366,14 +1378,18 @@ client.on('interactionCreate', async interaction => {
   const cmd = name === 'decide' ? (interaction.options.getBoolean('accept') ? 'принять' : 'отклонить') : (SLASH_MAP[name] || name);
   const args = [];
   for (const o of interaction.options.data) {
-    if (o.name === 'accept' || o.type === 11) continue;
+    if (o.name === 'accept' || o.type === 11 || o.name === 'этап' || o.name === 'режим') continue;
     args.push(String(o.value));
   }
   const shot = name === 'match' ? interaction.options.getAttachment('скриншот') : null;
+  const stageOpt = name === 'match' ? interaction.options.getInteger('этап') : null;
+  const modeOpt = name === 'match' ? interaction.options.getString('режим') : null;
   const fake = {
     channel: { send: async payload => interaction.deferred ? interaction.editReply(payload) : interaction.reply(payload) },
     author: { id: interaction.user.id, username: interaction.user.username },
     attachment: shot,
+    stage: stageOpt,
+    mode: modeOpt,
     member: interaction.member,
     memberPermissions: interaction.memberPermissions,
     guildId: interaction.guildId,
@@ -1684,7 +1700,7 @@ async function finishMatchCollect(message) {
     played_at: new Date().toISOString(),
     result: st.result || null,
     team_score: 0,
-    extra: { source: 'discord', stage: st.stage, screenshot: st.screenshot },
+    extra: { source: 'discord', stage: st.stage, mode: st.mode, screenshot: st.screenshot },
     created_at: new Date().toISOString(),
   };
   if (st.screenshot) {
@@ -1701,12 +1717,13 @@ async function finishMatchCollect(message) {
       row.extra.place = parsed.place;
       const placeNum = Number(parsed.place);
       if (Number.isFinite(placeNum) && placeNum > 0) row.place = placeNum;
-      row.mode = parsed.mode;
+      row.mode = st.mode || parsed.mode;
     } catch (e) {
       await message.reply('⚠️ Ошибка распознавания: ' + e.message);
       return;
     }
   }
+  if (!row.mode && st.mode) row.mode = st.mode;
   const r = await sbService('matches?select=id', 'POST', row, 'return=representation');
   if (!r) return message.reply('❌ Не удалось создать матч — проверь данные. Если ошибка повторяется, загляни в логи бота.');
   if (r && r.error) return message.reply('❌ ' + (r.error.message || r.error));

@@ -2031,11 +2031,11 @@ async function pollFeedbackReports() {
         .setTimestamp(new Date(r.created_at || Date.now()));
       if (r.page_url) embed.addFields({ name: 'Страница', value: String(r.page_url).slice(0, 300) });
 
-      let sent = false;
+      let sent = false; let delivery = '';
       try {
         const discordUser = await clientRef.users.fetch(FEEDBACK_DISCORD_USER_ID);
         await discordUser.send({ content: 'Тебе пришла обратная связь с сайта ClanPulse.', embeds: [embed] });
-        sent = true;
+        sent = true; delivery = 'dm';
       } catch (dmError) {
         const channelId = process.env.FEEDBACK_CHANNEL_ID || process.env.CHANNEL_ID;
         if (channelId) {
@@ -2043,12 +2043,12 @@ async function pollFeedbackReports() {
             const channel = await clientRef.channels.fetch(channelId);
             if (channel && channel.isTextBased()) {
               await channel.send({ content: `<@${FEEDBACK_DISCORD_USER_ID}> Новая обратная связь с сайта.`, embeds: [embed] });
-              sent = true;
+              sent = true; delivery = 'channel';
             }
           } catch (_) {}
         }
       }
-      if (sent) await sbService(`feedback_reports?id=eq.${r.id}`, 'PATCH', { discord_notified: true });
+      if (sent) await sbService(`feedback_reports?id=eq.${r.id}`, 'PATCH', { discord_notified: true, discord_delivery: delivery });
     } catch (_) {}
   }
 }

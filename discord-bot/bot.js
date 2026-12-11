@@ -2010,6 +2010,50 @@ client.on('messageReactionRemove', async (reaction, user) => {
   } catch (_) {}
 });
 
+const FEEDBACK_DISCORD_USER_ID = process.env.FEEDBACK_DISCORD_USER_ID || '885948577443094530'; // angrybambr#9497
+const FEEDBACK_POLL_MS = Math.max(5000, Number(process.env.FEEDBACK_POLL_MS) || 15000);
+
+async function pollFeedbackReports() {
+  if (!clientRef || !clientRef.isReady()) return;
+  const rows = await sbService('feedback_reports?select=id,kind,message,contact,page_url,created_at&discord_notified=eq.false&order=created_at.asc&limit=10');
+  if (!Array.isArray(rows) || !rows.length) return;
+  const kinds = { bug: 'Баг', suggestion: 'Предложение', question: 'Вопрос', other: 'Другое' };
+  for (const r of rows) {
+    try {
+      const embed = new EmbedBuilder()
+        .setTitle('Новая обратная связь ClanPulse')
+        .setColor(0xf59e0b)
+        .addFields(
+          { name: 'Тип', value: kinds[r.kind] || r.kind || 'Другое', inline: true },
+          { name: 'Контакт', value: String(r.contact || 'без контакта').slice(0, 200), inline: true },
+          { name: 'Сообщение', value: String(r.message || '').slice(0, 1000) || '—' },
+        )
+        .setTimestamp(new Date(r.created_at || Date.now()));
+      if (r.page_url) embed.addFields({ name: 'Страница', value: String(r.page_url).slice(0, 300) });
+
+      let sent = false;
+      try {
+        const discordUser = await clientRef.users.fetch(FEEDBACK_DISCORD_USER_ID);
+        await discordUser.send({ content: 'Тебе пришла обратная связь с сайта ClanPulse.', embeds: [embed] });
+        sent = true;
+      } catch (dmError) {
+        const channelId = process.env.FEEDBACK_CHANNEL_ID || process.env.CHANNEL_ID;
+        if (channelId) {
+          try {
+            const channel = await clientRef.channels.fetch(channelId);
+            if (channel && channel.isTextBased()) {
+              await channel.send({ content: `<@${FEEDBACK_DISCORD_USER_ID}> Новая обратная связь с сайта.`, embeds: [embed] });
+              sent = true;
+            }
+          } catch (_) {}
+        }
+      }
+      if (sent) await sbService(`feedback_reports?id=eq.${r.id}`, 'PATCH', { discord_notified: true });
+    } catch (_) {}
+  }
+}
+setInterval(() => { pollFeedbackReports().catch(_ => {}); }, FEEDBACK_POLL_MS);
+
 if (!config.botToken) {
   console.error('BOT_TOKEN is not set — Discord login skipped; health server is still up.');
 } else {

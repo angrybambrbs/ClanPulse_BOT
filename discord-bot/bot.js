@@ -1575,8 +1575,9 @@ client.on('clientReady', async () => {
   setInterval(() => postWeeklyDigest().catch(e => console.error('Weekly digest failed', e)), 30 * 60 * 1000);
   setTimeout(() => postWeeklyDigest().catch(() => {}), 2 * 60 * 1000);
   // Оптимистичная статистика + разбор нераспознанных раз в 7 дней
-  setInterval(async () => { await gatherStats(); await statDigest(); await repostUnrecognizedDigest(); }, 7 * 24 * 3600 * 1000);
-  setTimeout(async () => { await gatherStats(); await statDigest(); await repostUnrecognizedDigest(); }, 7 * 24 * 3600 * 1000);
+  // Авто-дайджест «Матчи без статистики» отключён; ручная команда !неподтверждено остаётся.
+  setInterval(async () => { await gatherStats(); await statDigest(); }, 7 * 24 * 3600 * 1000);
+  setTimeout(async () => { await gatherStats(); await statDigest(); }, 7 * 24 * 3600 * 1000);
 });
 
 // ── Мост двунаправленного чата ────────────────────────────────────────────
@@ -1611,7 +1612,7 @@ async function bridgePoll() {
   const byChannel = new Map(links.map((l) => [l.channel_id, l]));
   const chanIds = [...byChannel.keys()];
   // One query instead of one per message: message IDs and reply map.
-  const prior = await sbService('clan_messages?select=id,discord_msg_id&discord_msg_id=not.is.null&limit=500');
+  const prior = await sbService('clan_messages?select=id,discord_msg_id&discord_msg_id=not.is.null&order=created_at.desc&limit=500');
   const priorRows = Array.isArray(prior) ? prior : [];
   const discordBySiteId = Object.fromEntries(priorRows.map(r => [r.id, r.discord_msg_id]));
   const siteIdByDiscord = Object.fromEntries(priorRows.map(r => [r.discord_msg_id, r.id]));
@@ -1677,6 +1678,7 @@ async function bridgePoll() {
         const body = String(dm.content || '').trim();
         if (!body) continue;
         if (seenDiscordIds.has(dm.id)) continue;
+        if (await discordAlreadyPosted(dm.id)) { seenDiscordIds.add(dm.id); continue; }
         if (!discordUserCache.has(dm.author.id)) {
           let uid = null;
           try {
@@ -1687,11 +1689,11 @@ async function bridgePoll() {
         }
         const userId = discordUserCache.get(dm.author.id);
         console.log('Bridge: discord->site insert', { clan: link.clan_id, channel: link.channel_id, msgId: dm.id, body });
-        await sbService('clan_messages', 'POST', {
+        await sbService('clan_messages?on_conflict=discord_msg_id', 'POST', {
           clan_id: link.clan_id || null, user_id: userId, body, source: 'discord', channel_id: link.channel_id, discord_msg_id: dm.id,
           author_name: dm.author.global_name || dm.author.username || 'Discord', author_avatar: discordAvatar(dm.author),
           reply_to: siteIdByDiscord[discordRefId(dm)] || null,
-        });
+        }, 'resolution=ignore-duplicates,return=minimal');
         seenDiscordIds.add(dm.id);
       }
     }
@@ -1917,11 +1919,11 @@ client.on('messageCreate', async (message) => {
         const pl = await sbGet(`players?select=user_id&discord_id=eq.${message.author.id}&limit=1`);
         if (Array.isArray(pl) && pl.length && pl[0].user_id) userId = pl[0].user_id;
       } catch (e) { console.log('Bridge: user lookup failed', message.author.id, e.message); }
-      await sbService('clan_messages', 'POST', {
+      await sbService('clan_messages?on_conflict=discord_msg_id', 'POST', {
         clan_id: link.clan_id || null, user_id: userId, body: message.content, source: 'discord', channel_id: chanId, discord_msg_id: message.id,
         author_name: message.author.global_name || message.author.username || 'Discord', author_avatar: discordAvatar(message.author),
         reply_to: await discordReplyId(message),
-      });
+      }, 'resolution=ignore-duplicates,return=minimal');
     }
   } catch (e) { /* ignore, do not break commands */ }
   const text = message.content.trim();

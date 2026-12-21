@@ -353,6 +353,7 @@ async function postEventsDigest() {
       allowed_mentions: mention ? { parse: ['everyone'], roles: cs.mentions === 'role' && cs.mention_role_id ? [cs.mention_role_id] : [] } : { parse: [] },
     }).catch(() => null);
     if (upcoming.length) await postEventSignupCard(link.channel_id, upcoming[0].id).catch(() => null);
+    await postTournamentVoteCards(link.channel_id, link.clan_id).catch(() => null);
   }
 }
 
@@ -691,6 +692,77 @@ async function postEventSignupCard(channelId, eventId, force = false) {
     saveBridgeState();
   }
 }
+// ── Discord-голосование по турнирам (реакции ✅/❌, без входа на сайт) ──
+// Для каждого клана публикуем отдельный анонс ближайшего «Турнира» и ближайшего «турика».
+// Реакции пишутся в public.event_discord_rsvps по Discord ID (service_role).
+const VOTE_EMOJIS = ['✅', '❌'];
+async function fetchTournamentVoteEvents(clanId) {
+  const rows = await sbService(`clan_events?select=id,title,starts_at,kind&clan_id=eq.${clanId}&starts_at=gte.${new Date().toISOString()}&order=starts_at.asc&limit=50`);
+  const list = Array.isArray(rows) ? rows : [];
+  const isTour = e => e && (e.kind === 'tournament' || /турнир|турик/i.test(String(e.title || '')));
+  const tours = list.filter(isTour);
+  const byKind = new Map();
+  for (const e of tours) {
+    // Разделяем «Турнир» и «турик» по названию — это разные регулярные события.
+    const key = /турик/i.test(String(e.title || '')) ? 'turia' : 'turnir';
+    if (!byKind.has(key)) byKind.set(key, e);
+  }
+  return [...byKind.values()];
+}
+async function addDiscordReaction(channelId, messageId, emoji) {
+  try {
+    await fetch(`https://discord.com/api/v10/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me`, {
+      method: 'PUT', headers: { Authorization: 'Bot ' + config.botToken },
+    });
+  } catch (_) {}
+}
+async function renderTournamentVoteCard(event) {
+  const p = mskParts(event.starts_at);
+  const e = embed({
+    title: `🏆 Голосование: ${String(event.title || 'турнир')} · ${p.date}`,
+    description: `Начало **${p.time} МСК**\n\n✅ — буду · ❌ — не смогу\nСтавь реакцию — заходить на сайт не нужно. Счёт виден под реакциями.\n\nОтветить можно до начала события.`,
+    footer: { text: `vote:${event.id}` },
+  });
+  return { embeds: [e.toJSON()], allowed_mentions: { parse: [] } };
+}
+async function postTournamentVoteCards(channelId, clanId) {
+  if (!channelId || !clanId) return;
+  const events = await fetchTournamentVoteEvents(clanId);
+  if (!events.length) return;
+  bridgeState.voteCards = bridgeState.voteCards || {};
+  const recent = await recentChannelMessages(channelId, 30);
+  for (const ev of events) {
+    const marker = `vote:${ev.id}`;
+    if (bridgeState.voteCards[marker] && Date.now() - bridgeState.voteCards[marker] < 12 * 3600e3) continue;
+    if (recent.some(m => (m.embeds || []).some(x => String((x.footer && x.footer.text) || '').includes(marker)))) {
+      bridgeState.voteCards[marker] = Date.now();
+      saveBridgeState();
+      continue;
+    }
+    const payload = await renderTournamentVoteCard(ev);
+    const sent = await postToDiscord(channelId, payload).catch(() => null);
+    if (!sent || !sent.id) continue;
+    for (const emoji of VOTE_EMOJIS) await addDiscordReaction(channelId, sent.id, emoji);
+    bridgeState.voteCards[marker] = Date.now();
+    bridgeState.voteCards['msg:' + sent.id] = ev.id;
+    saveBridgeState();
+  }
+}
+async function recordVoteReaction(messageId, discordId, emoji, displayName, remove) {
+  bridgeState.voteCards = bridgeState.voteCards || {};
+  const eventId = bridgeState.voteCards['msg:' + messageId];
+  if (!eventId) return;
+  const answer = emoji === '✅' ? 'yes' : emoji === '❌' ? 'no' : null;
+  if (!answer) return;
+  if (remove) {
+    await sbService(`event_discord_rsvps?event_id=eq.${eventId}&discord_id=eq.${discordId}&answer=eq.${answer}`, 'DELETE');
+    return;
+  }
+  // Один ответ на事件: ✅ заменяет ❌ и наоборот.
+  await sbService('event_discord_rsvps?on_conflict=event_id,discord_id', 'POST', {
+    event_id: eventId, discord_id: discordId, answer, display_name: displayName || null, updated_at: new Date().toISOString(),
+  }, 'resolution=merge-duplicates,return=minimal');
+}
 async function upsertRsvpForUser(eventId, userId, answer) {
   return sbService('event_rsvps?on_conflict=event_id,user_id', 'POST', {
     event_id: eventId, user_id: userId, answer, updated_at: new Date().toISOString(),
@@ -846,19 +918,22 @@ async function postWeeklyDigest(force = false) {
         inline: false,
       });
       const under = [];
+      // Знаменатель — реальный активный состав клана на сайте, не сумма ролей-слотов.
+      const roster = await sbService(`players?select=id&clan_id=eq.${link.clan_id}&active=eq.true&limit=500`);
+      const cap = Array.isArray(roster) ? roster.length : 0;
       for (const ev of shown) {
-        const [sl, sg] = await Promise.all([
-          sbService(`event_slots?select=role,capacity&event_id=eq.${ev.id}`),
+        const [sg, voteYes, voteNo] = await Promise.all([
           sbService(`event_signups?select=role,status&event_id=eq.${ev.id}`),
+          sbService(`event_discord_rsvps?select=discord_id&event_id=eq.${ev.id}&answer=eq.yes`),
+          sbService(`event_discord_rsvps?select=discord_id&event_id=eq.${ev.id}&answer=eq.no`),
         ]);
-        const slots = (Array.isArray(sl) && sl.length) ? sl : EVENT_ROLE_FALLBACK;
         const signs = Array.isArray(sg) ? sg : [];
-        const cap = slots.reduce((s, x) => s + Number(x.capacity || 0), 0);
-        const going = signs.filter(x => x.status === 'going').length;
-        if (cap > 0) {
-          if (going === 0) under.push(`${evLabel(ev)} — записей нет (0/${cap})`);
-          else if ((cap - going) > cap * 0.3) under.push(`${evLabel(ev)} — ${going}/${cap}`);
-        }
+        const discordYes = Array.isArray(voteYes) ? voteYes.length : 0;
+        const discordNo = Array.isArray(voteNo) ? voteNo.length : 0;
+        const siteGoing = signs.filter(x => x.status === 'going').length;
+        const going = siteGoing + discordYes;
+        if (!going && !discordNo) under.push(`${evLabel(ev)} — записей нет (0/${cap})`);
+        else under.push(`${evLabel(ev)} — ✅ ${going}/${cap}${discordNo ? ` · ❌ ${discordNo}` : ''}`);
       }
       if (under.length) fields.push({ name: '🫥 Записи на события', value: under.join('\n'), inline: false });
     }
@@ -1585,7 +1660,7 @@ client.on('clientReady', async () => {
 // Дискорд → сайт: сообщения из привязанных каналов вставляются в clan_messages (source='discord').
 
 // ── Мост двунаправленного чата + синхронизация заявок ──────────────────
-const bridgeState = { apps: {}, seenMsgIds: {}, reactions: {}, lastReactions: 0, digests: {}, eventCards: {} };
+const bridgeState = { apps: {}, seenMsgIds: {}, reactions: {}, lastReactions: 0, digests: {}, eventCards: {}, voteCards: {} };
 function loadBridgeState() {
   try {
     const s = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, 'bridge_state.json'), 'utf8'));
@@ -1594,6 +1669,7 @@ function loadBridgeState() {
     if (s && s.reactions) Object.assign(bridgeState.reactions, s.reactions);
     if (s && s.digests) Object.assign(bridgeState.digests, s.digests);
     if (s && s.eventCards) Object.assign(bridgeState.eventCards, s.eventCards);
+    if (s && s.voteCards) Object.assign(bridgeState.voteCards, s.voteCards);
   } catch {}
 }
 function saveBridgeState() {
@@ -1990,6 +2066,7 @@ client.on('messageReactionAdd', async (reaction, user) => {
     if (user.bot) return;
     const emoji = reaction.emoji && reaction.emoji.name;
     if (!emoji || [...emoji].length > 16) return;
+    await recordVoteReaction(reaction.message.id, user.id, emoji, user.username, false).catch(() => {});
     const row = await sbService(`clan_messages?select=id&discord_msg_id=eq.${reaction.message.id}&limit=1`);
     if (!Array.isArray(row) || !row.length) return;
     const uid = await discordSiteUser(user.id);
@@ -2003,6 +2080,7 @@ client.on('messageReactionRemove', async (reaction, user) => {
     if (user.bot) return;
     const emoji = reaction.emoji && reaction.emoji.name;
     if (!emoji || [...emoji].length > 16) return;
+    await recordVoteReaction(reaction.message.id, user.id, emoji, user.username, true).catch(() => {});
     const row = await sbService(`clan_messages?select=id&discord_msg_id=eq.${reaction.message.id}&limit=1`);
     if (!Array.isArray(row) || !row.length) return;
     const uid = await discordSiteUser(user.id);

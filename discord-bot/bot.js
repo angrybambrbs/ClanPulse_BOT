@@ -308,6 +308,8 @@ async function postEventsDigest() {
   if (!links.length) return;
   for (const link of links) {
     const cs = await getClanBotSettings(link.clan_id);
+    // Голосование по турнирам работает независимо от дубль-проверки обычного дайджеста.
+    await postTournamentVoteCards(link.channel_id, link.clan_id).catch(() => null);
     if (cs.reminders === 'off') continue;
     const games = await fetchActiveGamesService(link.clan_id);
     if (!games.length) continue;
@@ -353,7 +355,6 @@ async function postEventsDigest() {
       allowed_mentions: mention ? { parse: ['everyone'], roles: cs.mentions === 'role' && cs.mention_role_id ? [cs.mention_role_id] : [] } : { parse: [] },
     }).catch(() => null);
     if (upcoming.length) await postEventSignupCard(link.channel_id, upcoming[0].id).catch(() => null);
-    await postTournamentVoteCards(link.channel_id, link.clan_id).catch(() => null);
   }
 }
 

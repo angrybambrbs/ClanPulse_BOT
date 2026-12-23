@@ -2099,7 +2099,7 @@ const VERIFY_DISCORD_USER_ID = process.env.VERIFY_DISCORD_USER_ID || process.env
 const VERIFY_POLL_MS = Math.max(15000, Number(process.env.VERIFY_POLL_MS) || 30000);
 async function pollVerificationRequests() {
   if (!clientRef || !clientRef.isReady()) return;
-  let rows = await sbService('clan_verifications?select=id,clan_id,requested_tier,ingame_name,note,created_at,status,clan_name&status=eq.pending&order=created_at.asc&limit=20');
+  let rows = await sbService('clan_verifications?select=id,clan_id,requested_tier,ingame_name,note,created_at,status&status=eq.pending&order=created_at.asc&limit=20');
   if (!Array.isArray(rows) || !rows.length) return;
   const clanIds = [...new Set(rows.map(r => r.clan_id).filter(Boolean))];
   let nameById = {};

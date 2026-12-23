@@ -1650,6 +1650,7 @@ client.on('clientReady', async () => {
   // Недельный дайджест: проверяем каждые 30 минут; отправка — понедельник после 10:00 МСК.
   setInterval(() => postWeeklyDigest().catch(e => console.error('Weekly digest failed', e)), 30 * 60 * 1000);
   setTimeout(() => postWeeklyDigest().catch(() => {}), 2 * 60 * 1000);
+  setTimeout(() => pollVerificationRequests().catch(() => {}), 15 * 1000);
   // Оптимистичная статистика + разбор нераспознанных раз в 7 дней
   // Авто-дайджест «Матчи без статистики» отключён; ручная команда !неподтверждено остаётся.
   setInterval(async () => { await gatherStats(); await statDigest(); }, 7 * 24 * 3600 * 1000);
@@ -1661,7 +1662,7 @@ client.on('clientReady', async () => {
 // Дискорд → сайт: сообщения из привязанных каналов вставляются в clan_messages (source='discord').
 
 // ── Мост двунаправленного чата + синхронизация заявок ──────────────────
-const bridgeState = { apps: {}, seenMsgIds: {}, reactions: {}, lastReactions: 0, digests: {}, eventCards: {}, voteCards: {} };
+const bridgeState = { apps: {}, seenMsgIds: {}, reactions: {}, lastReactions: 0, digests: {}, eventCards: {}, voteCards: {}, verifications: {} };
 function loadBridgeState() {
   try {
     const s = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, 'bridge_state.json'), 'utf8'));
@@ -1671,6 +1672,7 @@ function loadBridgeState() {
     if (s && s.digests) Object.assign(bridgeState.digests, s.digests);
     if (s && s.eventCards) Object.assign(bridgeState.eventCards, s.eventCards);
     if (s && s.voteCards) Object.assign(bridgeState.voteCards, s.voteCards);
+    if (s && s.verifications) bridgeState.verifications = s.verifications;
   } catch {}
 }
 function saveBridgeState() {
@@ -2092,6 +2094,45 @@ client.on('messageReactionRemove', async (reaction, user) => {
 });
 
 const FEEDBACK_DISCORD_USER_ID = process.env.FEEDBACK_DISCORD_USER_ID || '885948577443094530'; // angrybambr#9497
+
+const VERIFY_DISCORD_USER_ID = process.env.VERIFY_DISCORD_USER_ID || process.env.FEEDBACK_DISCORD_USER_ID || '885948577443094530';
+const VERIFY_POLL_MS = Math.max(15000, Number(process.env.VERIFY_POLL_MS) || 30000);
+async function pollVerificationRequests() {
+  if (!clientRef || !clientRef.isReady()) return;
+  let rows = await sbService('clan_verifications?select=id,clan_id,requested_tier,ingame_name,note,created_at,status,clan_name&status=eq.pending&order=created_at.asc&limit=20');
+  if (!Array.isArray(rows) || !rows.length) return;
+  const clanIds = [...new Set(rows.map(r => r.clan_id).filter(Boolean))];
+  let nameById = {};
+  if (clanIds.length) {
+    const clans = await sbService('clans?select=id,name&id=in.(' + clanIds.join(',') + ')');
+    if (Array.isArray(clans)) for (const c of clans) nameById[c.id] = c.name;
+  }
+  if (!bridgeState.verifications) bridgeState.verifications = {};
+  for (const r of rows) {
+    if (bridgeState.verifications[r.id]) continue;
+    const clanName = nameById[r.clan_id] || r.clan_name || 'Клан';
+    const content = 'Клан "' + clanName + '" отправил заявку на проверку (тир ' + (r.requested_tier || '—') + '). Посмотрите модерацию.';
+    let sent = false;
+    try {
+      const discordUser = await clientRef.users.fetch(VERIFY_DISCORD_USER_ID);
+      await discordUser.send({ content });
+      sent = true;
+    } catch (_) {
+      const channelId = process.env.FEEDBACK_CHANNEL_ID || process.env.CHANNEL_ID;
+      if (channelId) {
+        try {
+          const channel = await clientRef.channels.fetch(channelId);
+          if (channel && channel.isTextBased()) { await channel.send({ content: '<@' + VERIFY_DISCORD_USER_ID + '> ' + content }); sent = true; }
+        } catch (_) {}
+      }
+    }
+    if (sent) {
+      bridgeState.verifications[r.id] = new Date().toISOString();
+      saveBridgeState();
+    }
+  }
+}
+setInterval(() => { pollVerificationRequests().catch(_ => {}); }, VERIFY_POLL_MS);
 const FEEDBACK_POLL_MS = Math.max(5000, Number(process.env.FEEDBACK_POLL_MS) || 15000);
 
 async function pollFeedbackReports() {

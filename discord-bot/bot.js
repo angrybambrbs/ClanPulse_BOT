@@ -1345,6 +1345,33 @@ async function handleCommand(cmd, message, args = []) {
     return channel.send({ embeds: [e] });
   }
 
+  if (cmd === 'состав' || cmd === 'roster') {
+    const clanId = await fetchClanIdForDiscordUser(message.author.id);
+    if (!clanId) return channel.send('Не нашёл твой клан: привяжи Discord в профиле на сайте (нужен привязанный Discord-аккаунт).');
+    let squads = [], players = [];
+    try {
+      [squads, players] = await Promise.all([
+        sbService(`squads?select=id,name,leader_id,deputy_id&clan_id=eq.${clanId}&order=name`),
+        sbService(`players?select=id,nick,squad_id,active&clan_id=eq.${clanId}&active=eq.true&order=nick`)
+      ]);
+    } catch (e) { return channel.send('Не удалось загрузить состав: ' + e.message); }
+    squads = Array.isArray(squads) ? squads : [];
+    players = Array.isArray(players) ? players : [];
+    const byId = Object.fromEntries(players.map(p => [p.id, p]));
+    const lines = [];
+    squads.forEach(sq => {
+      const mem = players.filter(p => p.squad_id === sq.id);
+      const lead = sq.leader_id && byId[sq.leader_id] ? byId[sq.leader_id].nick : null;
+      const dep = sq.deputy_id && byId[sq.deputy_id] ? byId[sq.deputy_id].nick : null;
+      const roles = [lead ? '★ ' + lead : null, dep ? '☆ ' + dep : null].filter(Boolean).join(' · ');
+      lines.push(`**${sq.name}**${roles ? ' — ' + roles : ''} (${mem.length})\n${mem.length ? mem.map(p => '• ' + p.nick).join(', ') : '— пусто'}`);
+    });
+    const free = players.filter(p => !p.squad_id);
+    if (free.length) lines.push(`**Без отряда** (${free.length})\n${free.map(p => '• ' + p.nick).join(', ')}`);
+    const e = embed({ title: `👥 Состав клана · ${players.length} игроков`, description: lines.join('\n\n').slice(0, 3800) || 'Состав пока пуст.' });
+    return channel.send({ embeds: [e] });
+  }
+
   if (cmd === 'поиск' || cmd === 'search') {
     const q = args.join(' ').trim();
     const found = await fetchClansByName(q || '');
@@ -1488,6 +1515,7 @@ const SLASH_COMMANDS = [
     { name: 'result', description: 'победа / проигрыш / ничья', type: 3, required: true },
   ] },
   { name: 'week', description: 'Статистика недели' },
+  { name: 'roster', description: 'Состав клана: отряды, лидер и зам' },
   { name: 'events', description: 'События кланов' },
   { name: 'polls', description: 'Открытые опросы клана' },
   { name: 'maps', description: 'Статистика по картам' },
@@ -1509,7 +1537,7 @@ const CMD_HELP = {
   link: 'привязать канал к клану: чат / события / дайджест (лидер/офицер)', unlink: 'отвязать канал (лидер/офицер)',
   match: 'сбор матча по скриншоту', apps: 'заявки в кланы', rating: 'топ игроков клана',
   search: 'поиск клана', contact: 'клан по нику игрока', unconfirmed: 'матчи без подтверждённой статистики',
-  fix: 'исправить результат матча (лидер/офицер)', week: 'статистика недели', events: 'события кланов',
+  fix: 'исправить результат матча (лидер/офицер)', week: 'статистика недели', roster: 'состав клана: отряды и роли', events: 'события кланов',
   polls: 'открытые опросы клана', maps: 'статистика по картам', plan: 'тактики под карту',
   next: 'ближайшие события', matches: 'таблица матчей', profile: 'профиль клана',
   event: 'карточка сбора на ивент', top: 'топ Пульса за неделю', me: 'мой вклад в Пульс',
@@ -1521,7 +1549,7 @@ const SLASH_MAP = {
   contact: 'контакт', unconfirmed: 'неподтверждено', fix: 'править', week: 'статистика',
   events: 'события', matches: 'таблицы', profile: 'профиль',
   polls: 'опросы', maps: 'карты', plan: 'план', next: 'ближайшие',
-  event: 'сбор', top: 'топ', me: 'я',
+  event: 'сбор', top: 'топ', me: 'я', roster: 'состав',
 };
 
 // Глобальные команды Discord может кэшировать до часа. Дополнительно регистрируем

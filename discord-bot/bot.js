@@ -1348,28 +1348,29 @@ async function handleCommand(cmd, message, args = []) {
   if (cmd === 'состав' || cmd === 'roster') {
     const clanId = await fetchClanIdForDiscordUser(message.author.id);
     if (!clanId) return channel.send('Не нашёл твой клан: привяжи Discord в профиле на сайте (нужен привязанный Discord-аккаунт).');
-    let squads = [], players = [];
-    try {
-      [squads, players] = await Promise.all([
-        sbService(`squads?select=id,name,leader_id,deputy_id&clan_id=eq.${clanId}&order=name`),
-        sbService(`players?select=id,nick,squad_id,active&clan_id=eq.${clanId}&active=eq.true&order=nick`)
-      ]);
-    } catch (e) { return channel.send('Не удалось загрузить состав: ' + e.message); }
-    squads = Array.isArray(squads) ? squads : [];
-    players = Array.isArray(players) ? players : [];
+    const [squadsRaw, playersRaw] = await Promise.all([
+      sbService(`squads?select=id,name,leader_id,deputy_id&clan_id=eq.${clanId}&order=name`),
+      sbService(`players?select=id,nick,squad_id,active&clan_id=eq.${clanId}&active=eq.true&order=nick`)
+    ]);
+    if (!Array.isArray(squadsRaw) || !Array.isArray(playersRaw)) return channel.send('Не удалось загрузить состав (ошибка запроса к базе). Попробуй позже.');
+    const squads = squadsRaw;
+    const players = playersRaw;
     const byId = Object.fromEntries(players.map(p => [p.id, p]));
     const lines = [];
     squads.forEach(sq => {
-      const mem = players.filter(p => p.squad_id === sq.id);
+      const mem = players.filter(p => p.squad_id === sq.id || p.id === sq.leader_id || p.id === sq.deputy_id);
+      const seen = new Set();
+      const memUniq = mem.filter(p => { if (seen.has(p.id)) return false; seen.add(p.id); return true; });
       const lead = sq.leader_id && byId[sq.leader_id] ? byId[sq.leader_id].nick : null;
       const dep = sq.deputy_id && byId[sq.deputy_id] ? byId[sq.deputy_id].nick : null;
-      const roles = [lead ? '★ ' + lead : null, dep ? '☆ ' + dep : null].filter(Boolean).join(' · ');
-      lines.push(`**${sq.name}**${roles ? ' — ' + roles : ''} (${mem.length})\n${mem.length ? mem.map(p => '• ' + p.nick).join(', ') : '— пусто'}`);
+      const roles = [lead ? '★ ' + escArg(lead) : null, dep ? '☆ ' + escArg(dep) : null].filter(Boolean).join(' · ');
+      const names = memUniq.length ? memUniq.map(p => '• ' + escArg(p.nick)).join(', ') : '— пусто';
+      lines.push(`**${escArg(sq.name || 'Отряд')}**${roles ? ' — ' + roles : ''} (${memUniq.length})\n${names}`);
     });
-    const free = players.filter(p => !p.squad_id);
-    if (free.length) lines.push(`**Без отряда** (${free.length})\n${free.map(p => '• ' + p.nick).join(', ')}`);
+    const free = players.filter(p => !p.squad_id && !squads.some(sq => sq.leader_id === p.id || sq.deputy_id === p.id));
+    if (free.length) lines.push(`**Без отряда** (${free.length})\n${free.map(p => '• ' + escArg(p.nick)).join(', ')}`);
     const e = embed({ title: `👥 Состав клана · ${players.length} игроков`, description: lines.join('\n\n').slice(0, 3800) || 'Состав пока пуст.' });
-    return channel.send({ embeds: [e] });
+    return channel.send({ embeds: [e], allowedMentions: { parse: [] } });
   }
 
   if (cmd === 'поиск' || cmd === 'search') {
